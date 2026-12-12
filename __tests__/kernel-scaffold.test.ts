@@ -15,7 +15,7 @@ import { describe, it, expect, beforeAll, beforeEach, afterEach } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import { NODE_KINDS, EDGE_KINDS } from '../src/types';
-import { generateNodeId } from '../src/extraction/tree-sitter-helpers';
+import { TreeSitterExtractor } from '../src/extraction/tree-sitter';
 import { getKernel, tryKernelExtract, kernelRoutes, resetKernelForTests } from '../src/extraction/kernel';
 import { extractFromSource } from '../src/extraction';
 import { initGrammars, loadGrammarsForLanguages } from '../src/extraction/grammars';
@@ -140,12 +140,16 @@ describe.skipIf(!kernelBuilt)('kernel scaffold', () => {
       }
     });
 
-    it('kernel node ids are byte-identical to generateNodeId', () => {
+    it('kernel node ids match WASM byte-for-byte before and after line shifts', async () => {
+      await initGrammars();
+      await loadGrammarsForLanguages(['typescript']);
       const result = tryKernelExtract('src/utils.ts', FIXTURE, 'typescript')!;
-      for (const n of result.nodes) {
-        if (n.kind === 'file') continue;
-        expect(n.id).toBe(generateNodeId('src/utils.ts', n.kind, n.name, n.startLine));
-      }
+      const expected = new TreeSitterExtractor('src/utils.ts', FIXTURE, 'typescript').extract();
+      const shifted = tryKernelExtract('src/utils.ts', '\n' + FIXTURE, 'typescript')!;
+      const ids = result.nodes.map(n => n.id);
+      expect(ids.length).toBeGreaterThan(1);
+      expect(ids).toEqual(expected.nodes.map(n => n.id));
+      expect(ids).toEqual(shifted.nodes.map(n => n.id));
     });
 
     it('CODEGRAPH_KERNEL=0 kill switch disables routing', () => {

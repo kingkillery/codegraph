@@ -68,7 +68,8 @@
 //!   24  str  candidates (NUL-joined list)
 //!   32  str  fromNodeIdStr
 
-pub const KERNEL_ABI_VERSION: u8 = 2;
+// v3 requires declaration-based physical IDs; v2 emitted positional keys.
+pub const KERNEL_ABI_VERSION: u8 = 3;
 pub const NONE: u32 = 0xFFFF_FFFF;
 
 pub const META_SIZE: usize = 36;
@@ -143,9 +144,36 @@ pub const NONE_STR: StrRef = (NONE, 0);
 #[derive(Default)]
 pub struct Arena {
     buf: Vec<u8>,
+    declaration_counts: std::collections::HashMap<String, u32>,
 }
 
 impl Arena {
+    /// Mirror TreeSitterExtractor.syntaxShape and DeclarationIds.next. The arena
+    /// belongs to one file; only identical declarations share an ordinal.
+    pub fn declaration_id(
+        &mut self, path: &str, kind: &str, qualified: &str, node: tree_sitter::Node, src: &str,
+    ) -> String {
+        let mut shape = Vec::new();
+        let mut stack = vec![node];
+        while let Some(part) = stack.pop() {
+            let start = stack.len();
+            let mut cursor = part.walk();
+            stack.extend(part.children(&mut cursor).filter(|c| c.kind() != "comment"));
+            stack[start..].reverse();
+            let count = stack.len() - start;
+            shape.push(part.kind().to_owned());
+            shape.push(count.to_string());
+            if count == 0 {
+                shape.push(src[part.byte_range()].to_owned());
+            }
+        }
+        let anchor = serde_json::to_string(&(path, kind, qualified, shape)).expect("string tuple");
+        let ordinal = self.declaration_counts.entry(anchor.clone()).or_default();
+        let id = crate::ids::node_id(path, kind, &anchor, *ordinal);
+        *ordinal += 1;
+        id
+    }
+
     pub fn put(&mut self, s: &str) -> StrRef {
         let off = self.buf.len() as u32;
         self.buf.extend_from_slice(s.as_bytes());

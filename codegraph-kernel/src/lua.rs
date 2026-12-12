@@ -203,7 +203,6 @@ impl<'t> Walker<'t> {
             return None;
         }
         let start_line = self.line_of(node);
-        let id = ids::node_id(self.file_path, kind, name, start_line);
 
         // buildQualifiedName (1447-1460) — non-file stack NAMES joined `::`;
         // the receiver override (extractMethod:1790-1792) replaces it whole.
@@ -226,6 +225,18 @@ impl<'t> Walker<'t> {
         };
 
         let name_ref = self.arena.put(name);
+        let mut declaration = node;
+        if kind == "variable" {
+            let mut ancestor = Some(node);
+            while let Some(part) = ancestor {
+                if matches!(part.kind(), "assignment_statement" | "variable_declaration") {
+                    declaration = part;
+                    break;
+                }
+                ancestor = part.parent();
+            }
+        }
+        let id = self.arena.declaration_id(self.file_path, kind, &qualified, declaration, self.src);
         let qn_ref = self.arena.put(&qualified);
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());

@@ -52,6 +52,7 @@ dependencies = [
  "napi-build",
  "napi-derive",
  "regex",
+ "serde_json",
  "sha2",
  "tree-sitter",
  "tree-sitter-c",

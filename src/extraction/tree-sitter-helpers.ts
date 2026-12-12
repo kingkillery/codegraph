@@ -29,6 +29,18 @@ export function generateNodeId(
   return `${kind}:${hash}`;
 }
 
+/** One allocator per extracted file. Only equal anchors share a counter. */
+export class DeclarationIds {
+  private readonly counts = new Map<string, number>();
+
+  next(path: string, kind: NodeKind, ...parts: (string | string[])[]): string {
+    const anchor = JSON.stringify([path, kind, ...parts]);
+    const ordinal = this.counts.get(anchor) ?? 0;
+    this.counts.set(anchor, ordinal + 1);
+    return generateNodeId(path, kind, anchor, ordinal);
+  }
+}
+
 /**
  * Extract text from a syntax node
  */

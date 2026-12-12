@@ -489,7 +489,6 @@ impl<'t> Walker<'t> {
             return None;
         }
         let start_line = self.line_of(node);
-        let id = ids::node_id(self.file_path, kind, name, start_line);
         // (c/cpp define no resolveBody hook, so createNode's endLine extension
         // for sibling-body grammars never fires — endLine is the node's own.)
         let end_line = node.end_position().row as u32 + 1;
@@ -517,6 +516,7 @@ impl<'t> Walker<'t> {
             flags.set(FLAG_IS_ABSTRACT, v);
         }
         let name_ref = self.arena.put(name);
+        let id = self.arena.declaration_id(self.file_path, kind, &qualified, node, self.src);
         let qn_ref = self.arena.put(&qualified);
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());

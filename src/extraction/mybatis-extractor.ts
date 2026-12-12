@@ -1,5 +1,5 @@
 import { Edge, ExtractionError, ExtractionResult, Node, UnresolvedReference } from '../types';
-import { generateNodeId } from './tree-sitter-helpers';
+import { DeclarationIds, generateNodeId } from './tree-sitter-helpers';
 
 /**
  * MyBatisExtractor — parses MyBatis mapper XML files.
@@ -31,6 +31,7 @@ import { generateNodeId } from './tree-sitter-helpers';
  * the watcher can track it, but we emit no symbols.
  */
 export class MyBatisExtractor {
+  private readonly ids = new DeclarationIds();
   private filePath: string;
   private source: string;
   private nodes: Node[] = [];
@@ -203,15 +204,9 @@ export class MyBatisExtractor {
       const endLine = this.getLineNumber(absoluteIndex + m[0].length);
       const { qualifiedName: qualified, name } = this.qualifyStatement(namespace, id);
       const isSqlFragment = elemType === 'sql';
-      // The id-hash folds in the statement's byte offset (unique per statement
-      // in the file), not just the start line: two statements sharing a
-      // qualifiedName AND a start line — e.g. a vendor-split `databaseId` pair
-      // (`<select id="x" databaseId="oracle">…</select><select id="x"
-      // databaseId="mysql">…`) written on one line — would otherwise hash to
-      // the same node id, and `INSERT OR REPLACE INTO nodes` (id is the PRIMARY
-      // KEY) would silently drop one. qualifiedName and startLine are stored
-      // unchanged, so the Java↔XML suffix-match bridge is untouched.
-      const nodeId = generateNodeId(this.filePath, 'method', qualified, absoluteIndex);
+      // Vendor variants may share the same qualified name and line.
+      const signature = this.buildSignature(elemType, attrs, isSqlFragment);
+      const nodeId = this.ids.next(this.filePath, 'method', qualified, signature);
       const node: Node = {
         id: nodeId,
         kind: 'method',
@@ -219,7 +214,7 @@ export class MyBatisExtractor {
         qualifiedName: qualified,
         filePath: this.filePath,
         language: 'xml',
-        signature: this.buildSignature(elemType, attrs, isSqlFragment),
+        signature,
         startLine,
         endLine,
         startColumn: 0,

@@ -71,7 +71,7 @@ function lastSegment(fqcn: string): string | null {
  * e.g. `web/modules/custom/my_module/my_module.module` → `my_module`
  */
 function moduleNameFromPath(filePath: string): string | null {
-  const match = filePath.match(/\/([^/]+)\.[^./]+$/);
+  const match = filePath.match(/(?:^|\/)([^/]+)\.[^./]+$/);
   return match ? match[1]! : null;
 }
 

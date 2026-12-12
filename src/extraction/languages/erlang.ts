@@ -46,6 +46,7 @@ function collapseWs(text: string): string {
  * `fa` with no arity node falls back to the bare name key.
  */
 let exportsFile = '';
+let exportsSource = '';
 let exportsMemo: Set<string> | 'all' = new Set();
 
 /**
@@ -63,7 +64,8 @@ let lastFnArity = -1;
 let lastFnId = '';
 
 function moduleExports(node: SyntaxNode, source: string, filePath: string): Set<string> | 'all' {
-  if (filePath === exportsFile) return exportsMemo;
+  if (filePath === exportsFile && source === exportsSource) return exportsMemo;
+  exportsSource = source;
   let root: SyntaxNode = node;
   while (root.parent) root = root.parent;
   let result: Set<string> | 'all' = new Set<string>();
@@ -144,13 +146,14 @@ function handleFunDecl(node: SyntaxNode, ctx: ExtractorContext): boolean {
       const n = ctx.nodes[i];
       if (n && n.id === lastFnId) {
         if (node.endPosition.row + 1 > n.endLine) n.endLine = node.endPosition.row + 1;
-        break;
+        // Never attach to a prior extraction's node just because the path,
+        // name and arity match. It must exist in this extraction's graph.
+        ctx.pushScope(lastFnId);
+        for (const clause of clauses) ctx.visitFunctionBody(clause, lastFnId);
+        ctx.popScope();
+        return true;
       }
     }
-    ctx.pushScope(lastFnId);
-    for (const clause of clauses) ctx.visitFunctionBody(clause, lastFnId);
-    ctx.popScope();
-    return true;
   }
 
   const spec = precedingSpec(node, name, arity, ctx.source);

@@ -1,6 +1,6 @@
 import type { Node as SyntaxNode } from 'web-tree-sitter';
 import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference, Language } from '../types';
-import { generateNodeId } from './tree-sitter-helpers';
+import { DeclarationIds, generateNodeId } from './tree-sitter-helpers';
 import { TreeSitterExtractor } from './tree-sitter';
 import { getParser } from './grammars';
 
@@ -18,6 +18,7 @@ import { getParser } from './grammars';
  * grammar, delegating any `<cfscript>` tag bodies the same way.
  */
 export class CfmlExtractor {
+  private readonly ids = new DeclarationIds();
   private filePath: string;
   private source: string;
   private language: Language;
@@ -174,7 +175,7 @@ export class CfmlExtractor {
    */
   private extractComponent(openTag: SyntaxNode, containerId: string | undefined): SyntaxNode {
     const name = this.tagAttr(openTag, 'name') ?? this.componentNameFromPath();
-    const id = generateNodeId(this.filePath, 'class', name, openTag.startPosition.row + 1);
+    const id = this.ids.next(this.filePath, 'class', name);
 
     const classNode: Node = {
       id,
@@ -261,7 +262,7 @@ export class CfmlExtractor {
     if (!name) return;
 
     const kind = parentClassId ? 'method' : 'function';
-    const id = generateNodeId(this.filePath, kind, name, tag.startPosition.row + 1);
+    const id = this.ids.next(this.filePath, kind, parentClassId ?? '', name);
     const access = this.tagAttr(tag, 'access');
     const visibility = access === 'private' ? 'private'
       : access === 'package' ? 'internal'

@@ -16,7 +16,7 @@ import {
   UnresolvedReference,
 } from '../types';
 import { getParser, detectLanguage, isLanguageSupported, isFileLevelOnlyLanguage } from './grammars';
-import { generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
+import { DeclarationIds, generateNodeId, getNodeText, getChildByField, getPrecedingDocstring } from './tree-sitter-helpers';
 import { FN_REF_SPECS, captureFnRefCandidates, type FnRefSpec, type FnRefCandidate } from './function-ref';
 import { isGeneratedFile } from './generated-detection';
 import type { LanguageExtractor, ExtractorContext } from './tree-sitter-types';
@@ -437,6 +437,7 @@ export class TreeSitterExtractor {
   private source: string;
   private tree: Tree | null = null;
   private nodes: Node[] = [];
+  private readonly ids = new DeclarationIds();
   private edges: Edge[] = [];
   private unresolvedReferences: UnresolvedReference[] = [];
   // Value-reference edges (default ON; set CODEGRAPH_VALUE_REFS=0 to disable; see flushValueRefs).
@@ -1376,6 +1377,21 @@ export class TreeSitterExtractor {
     }
   }
 
+  // Encode tree structure and leaf tokens, not layout gaps between tokens.
+  // Whitespace inside string literals must remain distinguishable.
+  private syntaxShape(root: SyntaxNode): string[] {
+    const shape: string[] = [];
+    const stack = [root];
+    while (stack.length) {
+      const part = stack.pop()!;
+      const children = part.children.filter(c => c.type !== 'comment');
+      shape.push(part.type, String(children.length));
+      if (!children.length) shape.push(part.text);
+      for (let i = children.length - 1; i >= 0; --i) stack.push(children[i]!);
+    }
+    return shape;
+  }
+
   /**
    * Create a Node object
    */
@@ -1391,7 +1407,20 @@ export class TreeSitterExtractor {
       return null;
     }
 
-    const id = generateNodeId(this.filePath, kind, name, node.startPosition.row + 1);
+    // Only indistinguishable declarations share an occurrence counter.
+    let declaration = node;
+    if (kind === 'variable' && (this.language === 'lua' || this.language === 'luau')) {
+      // Lua reports the identifier span. Include its initializer in identity
+      // evidence without widening the stored source span.
+      for (let part: SyntaxNode | null = node; part; part = part.parent) {
+        if (part.type === 'assignment_statement' || part.type === 'variable_declaration') {
+          declaration = part;
+          break;
+        }
+      }
+    }
+    const evidence = this.syntaxShape(declaration);
+    const id = this.ids.next(this.filePath, kind, extra?.qualifiedName ?? this.buildQualifiedName(name), evidence);
 
     // Some grammars (e.g. Dart) model a function/method body as a *sibling* of
     // the signature node, so the declaration node's own range is just the
@@ -7231,6 +7260,40 @@ export function extractFromSource(
       if (!fw.extract) continue;
       try {
         const fwResult = fw.extract(filePath, source);
+        // Regex extractors use local position-based handles. Bind them before
+        // merging their references, retaining dispatch tags used by resolvers.
+        const fwIds = new DeclarationIds();
+        const translated = new Map<string, string>();
+        for (const n of fwResult.nodes) {
+          const tag = n.id.split(':', 1)[0]!;
+          const prefix = `${tag}:${filePath}:`;
+          if (!n.id.startsWith(prefix) || n.kind === 'file') continue;
+          const local = n.id.slice(prefix.length);
+          // Nuxt pages use a fixed sentinel, not a line number.
+          if (tag === 'route' && local === `${n.name}:1`) continue;
+          if (!local.startsWith(`${n.startLine}:`) && !local.endsWith(`:${n.startLine}`)) continue;
+          const key = fwIds.next(filePath, n.kind, fw.name, tag, n.qualifiedName, n.name);
+          const suffix = tag === 'route' && local.endsWith(':vue') ? ':vue' : '';
+          const id = `${tag}:${key}${suffix}`;
+          translated.set(n.id, id);
+          n.id = id;
+        }
+        for (const ref of fwResult.references) {
+          ref.fromNodeId = translated.get(ref.fromNodeId) ?? ref.fromNodeId;
+        }
+        // Drupal's standalone regex extractor uses line-based local handles.
+        // Bind those to actual syntax nodes before returning references.
+        if (detectedLanguage === 'php' && fwResult.references.length) {
+          const handles = new Map<string, string>();
+          for (const n of result.nodes) {
+            if (n.kind === 'function') {
+              handles.set(generateNodeId(filePath, n.kind, n.name, n.startLine), n.id);
+            }
+          }
+          for (const ref of fwResult.references) {
+            ref.fromNodeId = handles.get(ref.fromNodeId) ?? ref.fromNodeId;
+          }
+        }
         result.nodes.push(...fwResult.nodes);
         result.unresolvedReferences.push(...fwResult.references);
       } catch (err) {

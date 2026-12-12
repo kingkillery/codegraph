@@ -383,7 +383,6 @@ impl<'t> Walker<'t> {
             return None;
         }
         let start_line = self.line_of(node);
-        let id = ids::node_id(self.file_path, kind, name, start_line);
         // endLine extension via resolveBody — LIVE for kotlin function/method
         // kinds (in-range for this grammar, so practically a no-op — but the
         // hook is part of the contract).
@@ -430,6 +429,7 @@ impl<'t> Walker<'t> {
             _ => NONE_STR,
         };
         let name_ref = self.arena.put(name);
+        let id = self.arena.declaration_id(self.file_path, kind, &qualified, node, self.src);
         let qn_ref = self.arena.put(&qualified);
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());

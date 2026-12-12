@@ -17,7 +17,8 @@
  * path instead of mis-decoding.
  */
 
-export const KERNEL_ABI_VERSION = 2;
+// v3 requires declaration-based physical IDs; v2 emitted positional keys.
+export const KERNEL_ABI_VERSION = 3;
 
 /** Sentinel for "absent" in u32 slots and string-ref offsets. */
 export const NONE = 0xffffffff;

@@ -4,6 +4,8 @@
  * Coordinates file scanning, parsing, and database storage.
  */
 
+import { EXTRACTION_VERSION } from './extraction-version';
+import { IdentityLedger, LEDGER } from './identity-ledger';
 import * as fs from 'fs';
 import * as fsp from 'fs/promises';
 import * as path from 'path';
@@ -1750,6 +1752,7 @@ function resurrectRefFromDroppedEdge(
  */
 export class ExtractionOrchestrator {
   private rootDir: string;
+  private ledger: IdentityLedger;
   private queries: QueryBuilder;
   /**
    * Names of frameworks detected for this project, populated by indexAll().
@@ -1767,6 +1770,7 @@ export class ExtractionOrchestrator {
 
   constructor(rootDir: string, queries: QueryBuilder) {
     this.rootDir = rootDir;
+    this.ledger = new IdentityLedger(rootDir);
     this.queries = queries;
   }
 
@@ -1897,6 +1901,7 @@ export class ExtractionOrchestrator {
     // in file order preserves the #1015 determinism exactly.
     storeWriterOpts?: { dbPath: string; fastInit: boolean } | null
   ): Promise<IndexResult> {
+    this.ledger = new IdentityLedger(this.rootDir);
     const tGrammar = Date.now();
     await initGrammars();
     if (process.env.CODEGRAPH_SYNTH_TIMINGS) console.error(`[phase-timing] grammar-init: ${Date.now() - tGrammar}ms`);
@@ -2045,6 +2050,7 @@ export class ExtractionOrchestrator {
     let storeWriter: StoreWriter | null = null;
     if (
       storeWriterOpts &&
+      !this.ledger.enabled &&
       process.env.CODEGRAPH_NO_STORE_WORKER !== '1' &&
       fs.existsSync(storeWorkerPath)
     ) {
@@ -2510,6 +2516,11 @@ export class ExtractionOrchestrator {
    * Index specific files
    */
   async indexFiles(filePaths: string[]): Promise<IndexResult> {
+    const ledger = new IdentityLedger(this.rootDir);
+    // A prior full build may have parsed only in worker threads. Direct
+    // indexing needs parsers loaded in this process before resolving selectors.
+    await initGrammars();
+    await loadGrammarsForLanguages(preloadLanguagesForFiles(filePaths, loadExtensionOverrides(this.rootDir)));
     const startTime = Date.now();
     const errors: ExtractionError[] = [];
     let filesIndexed = 0;
@@ -2519,7 +2530,7 @@ export class ExtractionOrchestrator {
     let totalEdges = 0;
 
     for (const filePath of filePaths) {
-      const result = await this.indexFile(filePath);
+      const result = await this.indexFile(filePath, ledger);
 
       if (result.errors.length > 0) {
         errors.push(...result.errors);
@@ -2556,7 +2567,7 @@ export class ExtractionOrchestrator {
   /**
    * Index a single file
    */
-  async indexFile(relativePath: string): Promise<ExtractionResult> {
+  async indexFile(relativePath: string, ledger = new IdentityLedger(this.rootDir)): Promise<ExtractionResult> {
     // Indexing read: follow in-root symlinks (the `../` guard still applies), #935.
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
 
@@ -2593,7 +2604,7 @@ export class ExtractionOrchestrator {
       };
     }
 
-    return this.indexFileWithContent(relativePath, content, stats);
+    return this.indexFileWithContent(relativePath, content, stats, ledger);
   }
 
   /**
@@ -2603,7 +2614,8 @@ export class ExtractionOrchestrator {
   async indexFileWithContent(
     relativePath: string,
     content: string,
-    stats: fs.Stats
+    stats: fs.Stats,
+    ledger = new IdentityLedger(this.rootDir)
   ): Promise<ExtractionResult> {
     // Prevent `../` traversal; follow in-root symlinks like the directory walk (#935).
     const fullPath = validatePathWithinRoot(this.rootDir, relativePath, { allowSymlinkEscape: true });
@@ -2636,7 +2648,7 @@ export class ExtractionOrchestrator {
         ],
         durationMs: 0,
       };
-      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+      await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), ledger);
       return result;
     }
 
@@ -2658,7 +2670,7 @@ export class ExtractionOrchestrator {
     const result = extractFromSource(relativePath, content, language, frameworkNames);
 
     // Store in database
-    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder());
+    await this.storeExtractionResult(relativePath, content, language, stats, result, createYielder(), ledger);
 
     return result;
   }
@@ -2700,7 +2712,8 @@ export class ExtractionOrchestrator {
     language: Language,
     stats: fs.Stats,
     result: ExtractionResult,
-    onYield?: MaybeYield
+    onYield?: MaybeYield,
+    ledger = this.ledger
   ): Promise<void> {
     // A kernel result can arrive as an undecoded buffer transport (empty
     // node/edge arrays, tables riding in kernelBuffers). Decode it before
@@ -2715,7 +2728,13 @@ export class ExtractionOrchestrator {
     // own), and the files-table record still lands last, so crash recovery
     // is unchanged: a partially-stored file has no record and re-indexes.
     const STORE_CHUNK = 2000;
-    const contentHash = hashContent(content);
+    const contentHash = ledger.hash(filePath, hashContent(content));
+    ledger.apply(filePath, content, result);
+    // A ledger deletion can leave Git clean while the DB still contains
+    // ledger IDs. Include the old source paths even after that deletion.
+    if (ledger.has(filePath) && !this.queries.getMetadata('has_ledger_keys')) {
+      this.queries.setMetadata('has_ledger_keys', '1');
+    }
 
     // Check if file already exists and hasn't changed. A skip/failure MARKER
     // row (zero nodes + recorded errors, #1557) never blocks a store carrying
@@ -2724,7 +2743,9 @@ export class ExtractionOrchestrator {
     // successful retry's symbols — a permanent empty file presented as
     // recovered (the #1541 wipe, reintroduced through the marker path).
     const existingFile = this.queries.getFileByPath(filePath);
-    if (existingFile && existingFile.contentHash === contentHash) {
+    // Identical bytes do not imply identical extracted nodes across versions.
+    if (existingFile && existingFile.contentHash === contentHash &&
+        this.queries.getMetadata('indexed_with_extraction_version') === String(EXTRACTION_VERSION)) {
       const existingIsMarker =
         existingFile.nodeCount === 0 && (existingFile.errors?.length ?? 0) > 0;
       const incomingHasContent = result.nodes.length > 0;
@@ -2749,11 +2770,8 @@ export class ExtractionOrchestrator {
     //
     // We snapshot the edge plus the target node's (name, kind) so we can
     // re-resolve to the re-indexed target's NEW id. Node ids are
-    // `sha256(filePath:kind:name:line)`, so any line shift in the callee file
-    // (e.g. a docstring-only edit above the symbol) changes every target id and
-    // a naive re-insert by old id would silently drop every edge. Matching by
-    // (filePath, kind, name) is stable across line shifts; if the symbol was
-    // renamed/removed, no match is found and the edge stays dropped (correct).
+    // normally stable; a change of token or declaration evidence can still
+    // change a target ID. Never redirect a surviving target to a namesake.
     const crossFileIncomingEdges = existingFile
       ? this.queries.getCrossFileIncomingEdgesWithTarget(filePath)
       : [];
@@ -2826,13 +2844,8 @@ export class ExtractionOrchestrator {
       }
     }
 
-    // Re-insert cross-file incoming edges snapshotted before the delete,
-    // re-resolving each edge's target to the re-indexed node's new id by
-    // (filePath, kind, name). Node ids include the source line, so any line
-    // shift in the callee file (e.g. a docstring-only edit above the symbol)
-    // changes every target id and a naive re-insert by old id would drop them
-    // all. `insertEdges` still filters to endpoints that exist. This closes
-    // the #899 edge-drop on `sync`.
+    // Preserve surviving physical endpoints even when another declaration
+    // shares the same name. Fall back to a unique match for changed IDs.
     //
     // Edges whose callee (target) was renamed/removed during the re-index (no
     // match in `newNodesByKindName`) are not silently dropped anymore: each is
@@ -2885,7 +2898,7 @@ export class ExtractionOrchestrator {
   ): FileRecord {
     return {
       path: filePath,
-      contentHash: hashContent(content),
+      contentHash: this.ledger.hash(filePath, hashContent(content)),
       language,
       size: stats.size,
       modifiedAt: stats.mtimeMs,
@@ -2916,8 +2929,8 @@ export class ExtractionOrchestrator {
 
   /**
    * Re-attach cross-file incoming edges snapshotted before a re-index delete
-   * (#899): re-resolve each edge's target to the re-indexed node's new id by
-   * (kind, name); targets that vanished are resurrected as their original
+   * (#899): prefer a surviving ID, then a unique (kind, name) match.
+   * Ambiguous or vanished targets are resurrected as their original
    * unresolved ref (#1240's removal-side counterpart) when the edge carries
    * its refName stamp.
    */
@@ -2925,14 +2938,20 @@ export class ExtractionOrchestrator {
     crossFileIncomingEdges: Array<Edge & { targetKind: string; targetName: string; sourceFilePath: string; sourceLanguage: Language }>,
     validNodes: Node[]
   ): void {
-    const newNodesByKindName = new Map<string, string>();
+    if (!crossFileIncomingEdges.length) return;
+    const surviving = new Set<string>();
+    const newNodesByKindName = new Map<string, string | null>();
     for (const n of validNodes) {
-      newNodesByKindName.set(`${n.kind}\0${n.name}`, n.id);
+      surviving.add(n.id);
+      const key = `${n.kind}\0${n.name}`;
+      newNodesByKindName.set(key, newNodesByKindName.has(key) ? null : n.id);
     }
     const reinserted: Edge[] = [];
     const resurrected: UnresolvedReference[] = [];
     for (const e of crossFileIncomingEdges) {
-      const newTargetId = newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
+      const newTargetId = surviving.has(e.target)
+        ? e.target
+        : newNodesByKindName.get(`${e.targetKind}\0${e.targetName}`);
       if (newTargetId) {
         reinserted.push({ source: e.source, target: newTargetId, kind: e.kind, metadata: e.metadata, line: e.line, column: e.column, provenance: e.provenance });
       } else {
@@ -3032,6 +3051,8 @@ export class ExtractionOrchestrator {
      */
     backpressure?: () => Promise<void> | null
   ): Promise<SyncResult> {
+    this.ledger = new IdentityLedger(this.rootDir);
+    if (scopedPaths?.includes(LEDGER)) scopedPaths = undefined;
     await initGrammars(); // Initialize WASM runtime (grammars loaded lazily below)
     const startTime = Date.now();
     let filesChecked = 0;
@@ -3170,7 +3191,7 @@ export class ExtractionOrchestrator {
       // change that preserves both exactly is the blind spot every mtime-based
       // incremental tool accepts; `index --force` is the escape hatch. Git bumps
       // mtime on every file it writes during checkout/merge, so pulls are caught.)
-      if (tracked) {
+      if (tracked && !this.ledger.has(filePath) && !tracked.contentHash.startsWith('g9:')) {
         try {
           const stat = fs.statSync(fullPath);
           if (stat.size === tracked.size && Math.floor(stat.mtimeMs) === Math.floor(tracked.modifiedAt)) {
@@ -3192,7 +3213,7 @@ export class ExtractionOrchestrator {
         failedFilePaths.push(filePath);
         continue;
       }
-      const contentHash = hashContent(content);
+      const contentHash = this.ledger.hash(filePath, hashContent(content));
 
       if (!tracked) {
         filesToIndex.push(filePath);
@@ -3230,7 +3251,7 @@ export class ExtractionOrchestrator {
         currentFile: filePath,
       });
 
-      const result = await this.indexFile(filePath);
+      const result = await this.indexFile(filePath, this.ledger);
       if (result.errors.some(e => e.severity === 'error')) failedFilePaths.push(filePath);
       nodesUpdated += result.nodes.length;
 
@@ -3323,7 +3344,9 @@ export class ExtractionOrchestrator {
     let sinceCommit: string | null = null;
     try { sinceCommit = this.queries.getMetadata(INDEXED_AT_COMMIT_KEY) ?? null; } catch { /* advisory */ }
     const dirtyPaths = this.indexedDirtyPaths(sinceCommit);
-    const gitChanges = dirtyPaths !== null && canTrustGitFastPath(this.rootDir, sinceCommit)
+    this.ledger = new IdentityLedger(this.rootDir);
+    const gitChanges = !this.ledger.enabled && dirtyPaths !== null &&
+      !this.queries.getMetadata('has_ledger_keys') && canTrustGitFastPath(this.rootDir, sinceCommit)
       ? getGitChangedFiles(this.rootDir, sinceCommit)
       : null;
 
@@ -3353,7 +3376,7 @@ export class ExtractionOrchestrator {
           continue;
         }
         if (!tracked) added.push(filePath);
-        else if (tracked.contentHash !== hashContent(content)) modified.push(filePath);
+        else if (tracked.contentHash !== this.ledger.hash(filePath, hashContent(content))) modified.push(filePath);
       }
 
       return { added, modified, removed };
@@ -3391,7 +3414,7 @@ export class ExtractionOrchestrator {
         continue;
       }
 
-      const contentHash = hashContent(content);
+      const contentHash = this.ledger.hash(filePath, hashContent(content));
       const tracked = trackedMap.get(filePath);
 
       if (!tracked) {

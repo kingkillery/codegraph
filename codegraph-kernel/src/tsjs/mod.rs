@@ -348,7 +348,6 @@ impl<'t> Walker<'t> {
             return None;
         }
         let start_line = self.line_of(node);
-        let id = ids::node_id(self.file_path, kind, name, start_line);
 
         // endLine body extension: resolveBody only (TS/JS: function-valued
         // class fields whose body nests in the arrow / HOF-wrapped arrow).
@@ -390,6 +389,7 @@ impl<'t> Walker<'t> {
         }
 
         let name_ref = self.arena.put(name);
+        let id = self.arena.declaration_id(self.file_path, kind, &qualified, node, self.src);
         let qn_ref = self.arena.put(&qualified);
         let id_ref = self.arena.put(&id);
         let doc_ref = opt_str(&mut self.arena, extra.docstring.as_deref());

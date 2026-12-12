@@ -194,12 +194,15 @@ describe.skipIf(!kernelBuilt)('kernel Lua/Luau extraction parity', () => {
     expect(names).toContain('obj:foo');
   });
 
-  it('one-line duplicate declarations emit duplicate-id rows verbatim', () => {
+  it('one-line duplicate declarations retain distinct IDs across reordering', () => {
     const src = 'local x = 1; local x = 2\n';
     const result = assertParity('fixtures/dup.lua', src, 'lua', 2);
     const xs = result.nodes.filter((n) => n.kind === 'variable' && n.name === 'x');
     expect(xs).toHaveLength(2);
-    expect(xs[0]!.id).toBe(xs[1]!.id);
+    expect(xs[0]!.id).not.toBe(xs[1]!.id);
+    const reversed = assertParity('fixtures/dup.lua', 'local x = 2; local x = 1\n', 'lua', 2);
+    expect(reversed.nodes.filter(n => n.kind === 'variable' && n.name === 'x').map(n => n.id))
+      .toEqual([xs[1]!.id, xs[0]!.id]);
   });
 
   it('cross-dialect syntax defers to the wasm extractor', () => {

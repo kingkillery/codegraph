@@ -1,5 +1,5 @@
 import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference } from '../types';
-import { generateNodeId } from './tree-sitter-helpers';
+import { DeclarationIds, generateNodeId } from './tree-sitter-helpers';
 
 /**
  * LiquidExtractor - Extracts relationships from Liquid template files
@@ -11,6 +11,7 @@ import { generateNodeId } from './tree-sitter-helpers';
  * - Schema blocks ({% schema %}...{% endschema %})
  */
 export class LiquidExtractor {
+  private readonly ids = new DeclarationIds();
   private filePath: string;
   private source: string;
   private nodes: Node[] = [];
@@ -137,7 +138,7 @@ export class LiquidExtractor {
       const line = this.getLineNumber(match.index);
 
       // Create an import node for searchability
-      const importNodeId = generateNodeId(this.filePath, 'import', snippetName!, line);
+      const importNodeId = this.ids.next(this.filePath, 'import', tagType!, snippetName!);
       const importNode: Node = {
         id: importNodeId,
         kind: 'import',
@@ -162,7 +163,7 @@ export class LiquidExtractor {
       });
 
       // Create a component node for the snippet reference
-      const nodeId = generateNodeId(this.filePath, 'component', `${tagType}:${snippetName}`, line);
+      const nodeId = this.ids.next(this.filePath, 'component', tagType!, snippetName!);
 
       const node: Node = {
         id: nodeId,
@@ -211,7 +212,7 @@ export class LiquidExtractor {
       const line = this.getLineNumber(match.index);
 
       // Create an import node for searchability
-      const importNodeId = generateNodeId(this.filePath, 'import', sectionName!, line);
+      const importNodeId = this.ids.next(this.filePath, 'import', 'section', sectionName!);
       const importNode: Node = {
         id: importNodeId,
         kind: 'import',
@@ -236,7 +237,7 @@ export class LiquidExtractor {
       });
 
       // Create a component node for the section reference
-      const nodeId = generateNodeId(this.filePath, 'component', `section:${sectionName}`, line);
+      const nodeId = this.ids.next(this.filePath, 'component', 'section', sectionName!);
 
       const node: Node = {
         id: nodeId,
@@ -300,7 +301,7 @@ export class LiquidExtractor {
       }
 
       // Create a node for the schema
-      const nodeId = generateNodeId(this.filePath, 'constant', `schema:${schemaName}`, startLine);
+      const nodeId = this.ids.next(this.filePath, 'constant', 'schema', schemaName);
 
       const node: Node = {
         id: nodeId,
@@ -344,7 +345,7 @@ export class LiquidExtractor {
       const line = this.getLineNumber(match.index);
 
       // Create a variable node
-      const nodeId = generateNodeId(this.filePath, 'variable', variableName!, line);
+      const nodeId = this.ids.next(this.filePath, 'variable', variableName!);
 
       const node: Node = {
         id: nodeId,

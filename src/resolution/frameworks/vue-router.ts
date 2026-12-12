@@ -168,7 +168,8 @@ export type VueRouteTable = RootedRouteTable<VueAppRoutes>;
 
 /** True for a route node this resolver emitted, and no other. */
 function isVueConfigRoute(node: Node): boolean {
-  return node.id === routeId(node.filePath, node.startLine, node.name);
+  return node.id === routeId(node.filePath, node.startLine, node.name) ||
+    /^route:(?:route|ledger):[a-f0-9]+:vue$/.test(node.id);
 }
 
 /** True for a Nuxt page route `frameworks/vue.ts` emitted. */
@@ -176,7 +177,9 @@ function isNuxtPage(node: Node): boolean {
   return (
     node.language === 'vue' &&
     node.filePath.includes('/pages/') &&
-    node.id === `route:${node.filePath}:${node.name}:1`
+    (node.id === `route:${node.filePath}:${node.name}:1` ||
+      (node.id.startsWith('route:ledger:') && !node.id.endsWith(':vue') &&
+       node.qualifiedName === `${node.filePath}::route:${node.name}`))
   );
 }
 

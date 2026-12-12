@@ -125,16 +125,12 @@ describe.skipIf(!kernelBuilt)('kernel Dart extraction parity', () => {
     });
   }
 
-  it('double-walk pins: duplicate local-fn nodes share an id; refs interleave', () => {
+  it('double-walk pins: both scope visits survive with distinct physical keys', () => {
     const src = fs.readFileSync(path.join(FIXTURE_DIR, 'TortureDoubleWalk.dart'), 'utf8');
     const result = assertParity('fixtures/TortureDoubleWalk.dart', src, 5);
-    // Local functions are minted TWICE — same (kind,name,line) → the SAME id
-    // — once under the enclosing function, once under the file/class (the
-    // sibling-body revisit). A dedupe here would silently diverge.
-    const byId = new Map<string, number>();
-    for (const n of result.nodes) byId.set(n.id, (byId.get(n.id) ?? 0) + 1);
-    const dupes = [...byId.values()].filter((c) => c > 1);
-    expect(dupes.length).toBeGreaterThan(0);
+    const locations = result.nodes.map(n => JSON.stringify([n.kind, n.name, n.startLine, n.startColumn]));
+    expect(new Set(locations).size).toBeLessThan(locations.length);
+    expect(new Set(result.nodes.map(n => n.id)).size).toBe(result.nodes.length);
   });
 
   it('generated files extract but skip fn-ref and value-ref flushes', () => {

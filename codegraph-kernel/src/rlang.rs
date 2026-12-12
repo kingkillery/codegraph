@@ -180,7 +180,6 @@ impl<'t> Walker<'t> {
             return None;
         }
         let start_line = self.line_of(node);
-        let id = ids::node_id(self.file_path, kind, name, start_line);
 
         // buildQualifiedName (tree-sitter.ts:1447-1460): non-file stack names
         // joined `::` (namespacePrefix is always empty for R).
@@ -200,6 +199,7 @@ impl<'t> Walker<'t> {
         };
 
         let name_ref = self.arena.put(name);
+        let id = self.arena.declaration_id(self.file_path, kind, &qualified, node, self.src);
         let qn_ref = self.arena.put(&qualified);
         let id_ref = self.arena.put(&id);
         let sig_ref = match signature {

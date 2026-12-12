@@ -1,5 +1,5 @@
 import { Node, Edge, ExtractionResult, ExtractionError, UnresolvedReference } from '../types';
-import { generateNodeId } from './tree-sitter-helpers';
+import { DeclarationIds, generateNodeId } from './tree-sitter-helpers';
 
 /**
  * Custom extractor for Delphi DFM/FMX form files.
@@ -14,6 +14,7 @@ import { generateNodeId } from './tree-sitter-helpers';
  * - Event handlers (OnClick = MethodName) as UnresolvedReference → EdgeKind `references`
  */
 export class DfmExtractor {
+  private readonly ids = new DeclarationIds();
   private filePath: string;
   private source: string;
   private nodes: Node[] = [];
@@ -112,7 +113,7 @@ export class DfmExtractor {
       const objMatch = line.match(objectPattern);
       if (objMatch) {
         const [, , name, typeName] = objMatch;
-        const nodeId = generateNodeId(this.filePath, 'component', name!, lineNum);
+        const nodeId = this.ids.next(this.filePath, 'component', stack[stack.length - 1]!, name!, typeName!);
         this.nodes.push({
           id: nodeId,
           kind: 'component',
