@@ -66,6 +66,30 @@ def check(root):
     print('PASS: body continuity, identical-source replacement, ledger removal, raw calls and fresh rebuilds')
 
 
+def api_sync(project: Path) -> None:
+    """Invoke the checkout's public API, without the CLI's migration path."""
+    entry = Path(__file__).resolve().parents[1] / 'dist/index.js'
+    program = '''
+        const { CodeGraph } = require(process.argv[1]);
+        (async () => {
+          const graph = await CodeGraph.open(process.cwd());
+          try { await graph.sync(); } finally { graph.destroy(); }
+        })().catch(error => { console.error(error); process.exitCode = 1; });
+    '''
+    subprocess.run(['node', '-e', program, str(entry)], cwd=project, check=True, timeout=60)
+
+
+def migration_snapshot(project: Path) -> tuple[int, list[tuple], list[tuple]]:
+    """Compare the stamp, physical declarations with spans, and every edge."""
+    with closing(sqlite3.connect(project / '.codegraph/codegraph.db')) as db:
+        version, = db.execute("SELECT value FROM project_metadata WHERE key = "
+                              "'indexed_with_extraction_version'").fetchone()
+        nodes = sorted(db.execute('SELECT id,kind,name,qualified_name,file_path,start_line,'
+                                  'start_column,end_line,end_column FROM nodes'))
+        edges = sorted(db.execute('SELECT source,target,kind,line,col,metadata,provenance FROM edges'))
+        return int(version), nodes, edges
+
+
 def migrate(root, legacy_cli):
     """Pass a built legacy dist/bin/codegraph.js to test actual v26 storage."""
     live = root / 'legacy'
@@ -75,16 +99,36 @@ def migrate(root, legacy_cli):
     text = b'def leaf():\n    return 1\ndef handler():\n    return leaf()\ndef caller():\n    return handler()\n'
     for project in (live, fresh):
         (project / 'sample.py').write_bytes(text)
+    (live / 'edited.py').write_bytes(b'class Edited:\n    pass\n')
     subprocess.run(['node', str(legacy_cli), 'init', '-y'], cwd=live, check=True,
                    stdout=subprocess.DEVNULL, stdin=subprocess.DEVNULL, timeout=60)
     with closing(sqlite3.connect(live / '.codegraph/codegraph.db')) as db:
         old = {i for i, in db.execute("SELECT id FROM nodes WHERE kind='function'")}
         assert len(old) == 3
         assert db.execute("SELECT count(*) FROM edges WHERE kind='calls'").fetchone() == (2,)
-    migrated = graph(live, 'sync')
-    assert old.isdisjoint(row[1] for row in migrated[0])
-    assert migrated == graph(fresh, 'init -y') == graph(live, 'sync')
-    print('PASS: legacy physical-key transition, calls, clean rebuild and idempotent sync')
+    before = migration_snapshot(live)
+    assert before[0] == 26, 'expected a genuine extraction-version-26 index'
+    api = root / 'api'
+    shutil.copytree(live, api)
+    assert migration_snapshot(api) == before
+    # An ordinary incremental sync can refresh edited.py while leaving all
+    # three functions in sample.py under their legacy physical IDs.
+    for project in (api, live, fresh):
+        (project / 'edited.py').write_bytes(b'class Updated:\n    pass\n')
+    graph(fresh, 'init -y')
+    expected = migration_snapshot(fresh)
+    assert expected[0] > 26
+    for project, label in [(live, 'CLI sync'), (api, 'CodeGraph.sync()')]:
+        for attempt in (1, 2):
+            if project == api:
+                api_sync(project)
+            else:
+                graph(project, 'sync --quiet')
+            actual = migration_snapshot(project)
+            stale = old.intersection(row[0] for row in actual[1])
+            assert not stale, f'{label} retained v26 IDs: {sorted(stale)}'
+            assert actual == expected, (label, attempt, actual, expected)
+        print(f'PASS: {label} v26 migration equals fresh graph on both syncs')
 
 
 def cross_file(root):

@@ -1194,6 +1194,24 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
   }
 }
 
+// A sync outside a checkout otherwise spawns four failing Git processes.
+// Follow the real cwd and its ancestors, including worktree .git files and
+// bare repositories. Don't cache negative results: git init can happen later.
+function mayHaveGitRepository(rootDir: string): boolean {
+  if (process.env.GIT_DIR || process.env.GIT_WORK_TREE) return true;
+  try {
+    let dir = fs.realpathSync(rootDir);
+    for (;;) {
+      if (fs.existsSync(path.join(dir, '.git')) || fs.existsSync(path.join(dir, 'HEAD'))) return true;
+      const parent = path.dirname(dir);
+      if (parent === dir) return false;
+      dir = parent;
+    }
+  } catch {
+    return true; // If discovery is inconclusive, let Git decide.
+  }
+}
+
 /**
  * Get all files visible to git (tracked + untracked but not ignored).
  * Respects .gitignore at all levels (root, subdirectories) and descends into
@@ -1201,6 +1219,7 @@ function collectGitFiles(repoDir: string, prefix: string, files: Set<string>, em
  * (non-git project) so callers can fall back to a filesystem walk.
  */
 function getGitVisibleFiles(rootDir: string): Set<string> | null {
+  if (!mayHaveGitRepository(rootDir)) return null;
   try {
     // Check if the project directory is gitignored by a parent repo.
     // When rootDir lives inside a parent git repo that ignores it,
@@ -1292,6 +1311,7 @@ interface GitChanges {
  * with it); a full `codegraph index` reconciles that.
  */
 export function getGitChangedFiles(rootDir: string, sinceCommit?: string | null): GitChanges | null {
+  if (!mayHaveGitRepository(rootDir)) return null;
   try {
     // `git status` only ever describes the WORKING TREE, so a change that has
     // been committed leaves no entry and never enters the candidate set — the
@@ -1322,6 +1342,7 @@ export const INDEXED_AT_COMMIT_KEY = 'indexed_at_commit';
 
 /** HEAD's commit sha, or null in a non-git repo or one with no commits yet. */
 export function getGitHeadSha(rootDir: string): string | null {
+  if (!mayHaveGitRepository(rootDir)) return null;
   try {
     return execFileSync('git', ['rev-parse', 'HEAD'], {
       cwd: rootDir, encoding: 'utf-8', timeout: 5000, stdio: ['pipe', 'pipe', 'pipe'], windowsHide: true,

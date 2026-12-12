@@ -838,10 +838,19 @@ describe('Java end-to-end — field-injected bean trace (issue #389)', () => {
 
 describe('JVM FQN imports — end-to-end', () => {
   let tmpDir: string | undefined;
+  let graph: CodeGraph | undefined;
   afterEach(() => {
+    graph?.close();
+    graph = undefined;
     if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
     tmpDir = undefined;
   });
+
+  async function indexProject(dir: string): Promise<CodeGraph> {
+    graph = CodeGraph.initSync(dir);
+    await graph.indexAll();
+    return graph;
+  }
 
   it('resolves a Kotlin import when the file name differs from the class name', async () => {
     // Bar lives in Models.kt — the filesystem-based Java-style path lookup
@@ -856,8 +865,7 @@ describe('JVM FQN imports — end-to-end', () => {
       'package com.example.app\n\nimport com.example.Bar\n\nclass App {\n  fun run() { Bar().greet() }\n}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const bar = cg.getNodesByKind('class').find((n) => n.qualifiedName === 'com.example::Bar');
     expect(bar, 'Bar should be extracted with package-qualified name').toBeDefined();
@@ -872,8 +880,6 @@ describe('JVM FQN imports — end-to-end', () => {
       .getIncomingEdges(bar!.id)
       .find((e) => e.kind === 'imports');
     expect(reachesBar, 'an imports edge should resolve to Bar via FQN').toBeDefined();
-
-    cg.close();
   });
 
   it('resolves a Kotlin top-level function import', async () => {
@@ -887,8 +893,7 @@ describe('JVM FQN imports — end-to-end', () => {
       'package com.example.app\n\nimport com.example.util\n\nfun main() { util() }\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const util = cg.getNodesByKind('function').find((n) => n.qualifiedName === 'com.example::util');
     expect(util, 'top-level util() should be extracted under com.example').toBeDefined();
@@ -908,8 +913,7 @@ describe('JVM FQN imports — end-to-end', () => {
       'package com.example.app\n\nimport com.example.JavaBar\n\nfun main() { JavaBar().greet() }\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const javaBar = cg.getNodesByKind('class').find((n) => n.qualifiedName === 'com.example::JavaBar');
     expect(javaBar, 'JavaBar should be extracted under com.example regardless of language').toBeDefined();
@@ -940,8 +944,7 @@ describe('JVM FQN imports — end-to-end', () => {
       'package app\n\nimport com.example.beta.Bar\n\nfun b() { Bar().who() }\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const alphaBar = cg.getNodesByKind('class').find((n) => n.qualifiedName === 'com.example.alpha::Bar');
     const betaBar = cg.getNodesByKind('class').find((n) => n.qualifiedName === 'com.example.beta::Bar');

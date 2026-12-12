@@ -333,8 +333,8 @@ describe('GET /api/events', () => {
   }, 60_000);
 
   it('stops serving a symbol a sync in another process deleted', async () => {
-    // A node's id contains its start line, so pushing two lines in above
-    // `shout` gives it a different id. The old one must go — the query layer
+    // Line shifts alone preserve physical IDs. Change the unregistered body
+    // too, to retire the cached key while retaining the name and call. The query layer
     // keeps an LRU of nodes by id that only its OWN writes invalidate, so
     // without `GraphSession` dropping it this endpoint would keep answering
     // 200 with a row that is no longer in the database, while `/api/search`
@@ -343,9 +343,8 @@ describe('GET /api/events', () => {
     const oldId = before.results.items[0].id as string;
     expect((await request(`/api/node/${encodeURIComponent(oldId)}`)).status).toBe(200);
 
-    fs.writeFileSync(fixture('src/greet.ts'), `// one
-// two
-${ORIGINAL}`);
+    const changed = ORIGINAL.replace('greet(name)', 'greet(name.trim())');
+    fs.writeFileSync(fixture('src/greet.ts'), `// one\n// two\n${changed}`);
     const writer = CodeGraph.openSync(projectRoot);
     await writer.sync();
     writer.close();

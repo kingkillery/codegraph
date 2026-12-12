@@ -284,7 +284,7 @@ function componentIn(text: string): string | null {
   return /(?:^|[^\w$])component\s*:\s*([A-Z][A-Za-z0-9_]*)/.exec(text)?.[1] ?? /^\s*([A-Z][A-Za-z0-9_]*)\s*$/.exec(text)?.[1] ?? null;
 }
 
-/** The id a TanStack route carries — a verbatim reconstruction, so the table can recognise its own. */
+/** File-local handle used before framework merging assigns a durable key. */
 function routeId(filePath: string, line: number, path: string): string {
   return `route:${filePath}:${line}:${path}:tanstack`;
 }
@@ -297,7 +297,8 @@ export type TanstackTable = RootedRouteTable;
 
 /** True for a route node this resolver emitted, and no other. */
 function isTanstackRoute(node: Node): boolean {
-  return node.id === routeId(node.filePath, node.startLine, node.name);
+  return node.id === routeId(node.filePath, node.startLine, node.name) ||
+    node.qualifiedName === `${node.filePath}::tanstack-router:route:${node.name}`;
 }
 
 const tables = new WeakMap<ResolutionContext, TanstackTable>();

@@ -7264,6 +7264,8 @@ export function extractFromSource(
         // merging their references, retaining dispatch tags used by resolvers.
         const fwIds = new DeclarationIds();
         const translated = new Map<string, string>();
+        const counts = new Map<string, number>();
+        for (const { id } of fwResult.nodes) counts.set(id, (counts.get(id) ?? 0) + 1);
         for (const n of fwResult.nodes) {
           const tag = n.id.split(':', 1)[0]!;
           const prefix = `${tag}:${filePath}:`;
@@ -7272,11 +7274,22 @@ export function extractFromSource(
           // Nuxt pages use a fixed sentinel, not a line number.
           if (tag === 'route' && local === `${n.name}:1`) continue;
           if (!local.startsWith(`${n.startLine}:`) && !local.endsWith(`:${n.startLine}`)) continue;
+          if (counts.get(n.id)! > 1) {
+            throw new Error(`Ambiguous framework node id in ${fw.name}: ${n.id}`);
+          }
           const key = fwIds.next(filePath, n.kind, fw.name, tag, n.qualifiedName, n.name);
-          const suffix = tag === 'route' && local.endsWith(':vue') ? ':vue' : '';
+          const suffix = tag === 'route' && fw.name === 'vue-router' ? ':vue' : '';
           const id = `${tag}:${key}${suffix}`;
           translated.set(n.id, id);
-          n.id = id;
+        }
+        for (const n of fwResult.nodes) {
+          n.id = translated.get(n.id) ?? n.id;
+          // Persist the owner separately from the physical key: switching
+          // routers need not replace a registered screen. Qualify only after
+          // allocating IDs to preserve the existing source-derived digests.
+          if (n.kind === 'route' && ['react', 'tanstack-router', 'vue-router'].includes(fw.name)) {
+            n.qualifiedName = `${filePath}::${fw.name}:route:${n.name}`;
+          }
         }
         for (const ref of fwResult.references) {
           ref.fromNodeId = translated.get(ref.fromNodeId) ?? ref.fromNodeId;

@@ -911,9 +911,8 @@ describe('FileWatcher', () => {
       const initialStats = cg.getStats();
       const initialNodes = initialStats.nodeCount;
 
-      cg.watch({ debounceMs: 300 });
-      // Let the watcher install before writing, so the event isn't missed.
-      await new Promise((r) => setTimeout(r, 100));
+      const onSyncComplete = vi.fn();
+      expect(cg.watch({ debounceMs: 300, onSyncComplete })).toBe(true);
 
       // Real fs write — no synthetic event. The live watcher must catch it.
       fs.writeFileSync(
@@ -921,10 +920,11 @@ describe('FileWatcher', () => {
         'export function added() { return 42; }'
       );
 
-      // Wait for auto-sync to pick it up (real OS event delivery + debounce).
+      // Nodes become visible before resolution and maintenance finish. Don't
+      // close the database while the watcher still has a sync in flight.
       await waitFor(() => {
         const stats = cg.getStats();
-        return stats.nodeCount > initialNodes;
+        return onSyncComplete.mock.calls.length > 0 && stats.nodeCount > initialNodes;
       }, 8000);
 
       // The new function should be in the graph.

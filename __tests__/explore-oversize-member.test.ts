@@ -160,7 +160,10 @@ describe('CG-30 — an oversize cluster member is bounded, not unbounded', () =>
       const source = fs.readFileSync(path.join(testDir, GIANT), 'utf-8').split('\n');
       const numbered = response
         .split('\n')
-        .map((l) => /^(\d+)\t(.*)$/.exec(l))
+        // dotAll: `.` excludes `\r`, so on a CRLF checkout no numbered line
+        // would parse. `source` is split on `\n` only, so the `\r` must be
+        // captured for the byte-exact comparison below to see the whole line.
+        .map((l) => /^(\d+)\t(.*)$/s.exec(l))
         .filter((m): m is RegExpExecArray => m !== null)
         .filter((m) => Number(m[1]) >= 1 && Number(m[1]) <= source.length);
       const matching = numbered.filter((m) => source[Number(m[1]) - 1] === m[2]);

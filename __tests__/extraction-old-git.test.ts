@@ -6,12 +6,12 @@
  * after it pushed the worker past its memory ceiling.
  */
 
-import { describe, it, expect, beforeEach, afterEach } from 'vitest';
+import { describe, it, expect, beforeEach, afterEach, vi } from 'vitest';
 import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
-import { execFileSync } from 'child_process';
-import { scanDirectory } from '../src/extraction';
+import * as cp from 'child_process';
+import { getGitChangedFiles, getGitHeadSha, scanDirectory } from '../src/extraction';
 
 function createTempDir(): string {
   return fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-test-'));
@@ -25,14 +25,18 @@ function createTempDir(): string {
 // git-visible path went with it: `includeIgnored`, gitlink recursion and the
 // `codegraph.json` `include` allowlist all silently stopped applying (#1549).
 //
-// A PATH shim reproduces that on any git version, which is what makes this
-// testable in CI at all.
+// Intercept just the unsupported invocation. A shell script on PATH cannot
+// stand in for git.exe on Windows; all supported invocations use real Git.
+vi.mock('child_process', async importOriginal => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, execFileSync: vi.fn(actual.execFileSync) };
+});
+
 describe('Old git without `ls-files -s --recurse-submodules` support (#1549)', () => {
   let tempDir: string;
-  let originalPath: string | undefined;
 
   const runGit = (cwd: string, ...args: string[]) =>
-    execFileSync('git', args, { cwd, stdio: 'pipe' });
+    cp.execFileSync('git', args, { cwd, stdio: 'pipe', windowsHide: true });
 
   const makeRepo = (dir: string, base: string) => {
     fs.mkdirSync(dir, { recursive: true });
@@ -44,39 +48,34 @@ describe('Old git without `ls-files -s --recurse-submodules` support (#1549)', (
     runGit(dir, 'commit', '-q', '-m', `${base} init`);
   };
 
-  /** A `git` that dies exactly like < 2.36 when it sees -s with --recurse-submodules. */
-  const installOldGitShim = () => {
-    const shimDir = path.join(tempDir, '.shim');
-    fs.mkdirSync(shimDir, { recursive: true });
-    const realGit = execFileSync('which', ['git']).toString().trim();
-    const shim = path.join(shimDir, 'git');
-    fs.writeFileSync(
-      shim,
-      [
-        '#!/bin/sh',
-        'for a in "$@"; do',
-        '  [ "$a" = "--recurse-submodules" ] && rs=1',
-        '  [ "$a" = "-s" ] && st=1',
-        'done',
-        'if [ -n "$rs" ] && [ -n "$st" ]; then',
-        '  echo "fatal: ls-files --recurse-submodules unsupported mode" >&2',
-        '  exit 128',
-        'fi',
-        `exec ${JSON.stringify(realGit)} "$@"`,
-      ].join('\n'),
-    );
-    fs.chmodSync(shim, 0o755);
-    originalPath = process.env.PATH;
-    process.env.PATH = `${shimDir}:${originalPath ?? ''}`;
-  };
-
   beforeEach(() => {
     tempDir = createTempDir();
   });
 
   afterEach(() => {
-    if (originalPath !== undefined) process.env.PATH = originalPath;
-    originalPath = undefined;
+    vi.restoreAllMocks();
+    fs.rmSync(tempDir, { recursive: true, force: true });
+  });
+
+  it('avoids repository probes outside a checkout but notices a new parent repository', () => {
+    const nested = path.join(tempDir, 'nested');
+    fs.mkdirSync(nested);
+    fs.writeFileSync(path.join(nested, 'a.ts'), 'export const a = 1;');
+    const probe = vi.spyOn(cp, 'execFileSync');
+    probe.mockClear();
+    expect(getGitHeadSha(nested)).toBeNull();
+    expect(getGitChangedFiles(nested)).toBeNull();
+    expect(scanDirectory(nested)).toContain('a.ts');
+    // Global ignore rules still apply outside a repository.
+    expect(probe.mock.calls.filter(([file]) => file === 'git').map(([, args]) => args))
+      .toEqual([['-C', nested, 'config', '--get', 'core.excludesFile']]);
+
+    makeRepo(tempDir, 'root');
+    expect(getGitHeadSha(nested)).toMatch(/^[0-9a-f]{40,64}$/);
+    expect(getGitChangedFiles(nested)).not.toBeNull();
+    fs.writeFileSync(path.join(tempDir, '.gitignore'), 'ignored.ts\n');
+    fs.writeFileSync(path.join(nested, 'ignored.ts'), 'export const ignored = 1;');
+    expect(scanDirectory(nested)).toEqual(['a.ts']);
   });
 
   it('still honours includeIgnored when `ls-files --recurse-submodules` is unsupported', () => {
@@ -95,13 +94,27 @@ describe('Old git without `ls-files -s --recurse-submodules` support (#1549)', (
     // Baseline: the real git resolves both files.
     const withRealGit = scanDirectory(root);
     expect(withRealGit).toContain('a.ts');
-    expect(withRealGit).toContain(path.join('dir_b', 'b.ts'));
+    expect(withRealGit).toContain('dir_b/b.ts');
 
-    installOldGitShim();
+    const real = cp.execFileSync;
+    let rejected = 0;
+    let retried = 0;
+    vi.spyOn(cp, 'execFileSync').mockImplementation(((file: string, args: string[], options: cp.ExecFileSyncOptions) => {
+      if (file === 'git' && args[0] === 'ls-files' && args.includes('-s')) {
+        if (args.includes('--recurse-submodules')) {
+          rejected++;
+          throw new Error('fatal: ls-files --recurse-submodules unsupported mode');
+        }
+        if (rejected) retried++;
+      }
+      return real(file, args, options);
+    }) as typeof cp.execFileSync);
 
     // The opted-in file must survive the unsupported-mode failure, not vanish.
     const withOldGit = scanDirectory(root);
+    expect(rejected).toBeGreaterThan(0);
+    expect(retried).toBe(rejected);
     expect(withOldGit).toContain('a.ts');
-    expect(withOldGit).toContain(path.join('dir_b', 'b.ts'));
+    expect(withOldGit).toContain('dir_b/b.ts');
   });
 });

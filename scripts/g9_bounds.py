@@ -1,4 +1,6 @@
 """Executable G9 counterexample and real CLI probe. Run without -O."""
+import hashlib
+import json
 from contextlib import closing
 from pathlib import Path
 import shutil
@@ -64,10 +66,47 @@ def probe(root, command, text):
         return row[0]
 
 
+def retirement_omission(root: Path) -> None:
+    """A -> B -> A is illegal; B -> A can legitimately introduce A."""
+    current = {'path': 'sample.py', 'kind': 'function', 'name': 'replace',
+               'sha256': hashlib.sha256(BEFORE.encode()).hexdigest(),
+               'action': 'replace', 'previous': 'B', 'identity': 'A'}
+    retained = {'version': 1, 'records': [current], 'retired': ['A']}
+    omitted = {**retained, 'retired': []}
+    assert retained['records'] == omitted['records']
+    # Dropping A from the first history makes it indistinguishable from
+    # the second, even though only the second should allocate A again.
+    birth = root / 'birth'
+    birth.mkdir()
+    first = {**current, 'action': 'continue'}
+    del first['previous']
+    (birth / '.codegraph-identities').write_text(
+        json.dumps({'version': 1, 'records': [first]}), encoding='utf8')
+    original = probe(birth, 'init -y', BEFORE)
+    for label, manifest in [('retained', retained), ('omitted', omitted)]:
+        project = root / label
+        project.mkdir()
+        (project / '.codegraph-identities').write_text(json.dumps(manifest), encoding='utf8')
+        if label == 'retained':
+            (project / 'sample.py').write_bytes(BEFORE.encode())
+            result = subprocess.run([shutil.which('codegraph'), 'init', '-y'], cwd=project,
+                                    check=False, timeout=60, stdin=subprocess.DEVNULL,
+                                    stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
+            assert result.returncode != 0 and b'Retired identity reused' in result.stdout, result.stdout
+        else:
+            reused = probe(project, 'init -y', BEFORE)
+            assert reused == 'function:ledger:' + 'A'.encode('utf-16-le').hex(), reused
+            assert reused == original, 'omission should reproduce the original physical key'
+    print('PASS: identical current records reject A with retirement, reuse A without it')
+
+
 if __name__ == '__main__':
+    if not __debug__:
+        raise RuntimeError('G9 requires enabled assertions')
     proof()
     with tempfile.TemporaryDirectory() as directory:
         base = Path(directory)
+        retirement_omission(base)
         live = base / 'live'
         original = probe(live, 'init -y', BEFORE)
         stable = []

@@ -10,8 +10,11 @@ import type { ExtractionResult } from '../types';
 // "name":"f","action":"continue","identity":"f-v1"}]}
 // Reuse the token for continuity. For replacement supply a fresh token and
 // previous:<retired token>. startLine/startColumn disambiguate siblings only.
-// Carry older retired tokens in the top-level "retired" array when a
-// replacement record is superseded. Clean rebuilds have no other history.
+// `retired` is part of the authoritative history, not optional metadata.
+// The current replacement carries its predecessor in `previous`. Once
+// superseded, every replacement predecessor remains in `retired` forever.
+// A clean rebuild cannot detect an omitted retirement record. Continuity
+// guarantees depend on the manifest retaining that complete set.
 interface RecordEntry {
   path: string;
   sha256: string;
@@ -107,11 +110,9 @@ export class IdentityLedger {
       // UTF-16LE preserves every JS code unit, including unpaired surrogates.
       // Unlike a truncated digest this token has an exact inverse.
       const id = `${node.kind}:ledger:${Buffer.from(r.identity, 'utf16le').toString('hex')}`;
-      // These dispatch markers distinguish framework nodes from plain syntax
-      // nodes of the same kind in callback synthesis and Vue route lookup.
+      // Callback synthesis distinguishes these nodes from plain syntax.
       const marker = node.id.match(/^(expo-module|fabric-component):/)?.[0] ?? '';
-      const vue = node.kind === 'route' && node.id.endsWith(':vue');
-      mapping.set(node.id, marker + id + (vue ? ':vue' : ''));
+      mapping.set(node.id, marker + id);
     }
     const key = (id: string) => mapping.get(id) ?? id;
     for (const n of result.nodes) n.id = key(n.id);

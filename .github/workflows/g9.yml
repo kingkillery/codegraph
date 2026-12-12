@@ -1,0 +1,52 @@
+name: G9 identity
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  identity:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 22
+          cache: npm
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - run: npm ci
+      - run: python -m pip install z3-solver
+      - name: Build the CLI and put this checkout on PATH
+        run: |
+          node node_modules/typescript/bin/tsc -p tsconfig.json
+          npm run copy-assets
+          chmod +x dist/bin/codegraph.js
+          ln -s "$PWD/dist/bin/codegraph.js" "$RUNNER_TEMP/codegraph"
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Format stability and framework binding
+        run: node scripts/g9-format.cjs
+      - name: Ledger continuity and replacement
+        run: python scripts/g9_ledger.py
+      - name: Retirement and source-only bounds
+        run: python scripts/g9_bounds.py
+      - name: Allocation, translation and migration refinement
+        run: python scripts/g9_refinement.py
+      - name: Mixed-history regression
+        run: python scripts/g9.py --mixed-fixture
+
+# Release only, outside ordinary CI, using the freshly built CLI on PATH:
+#   python scripts/g9_ledger.py --legacy-cli <genuine-v26-dist/bin/codegraph.js>
+#   python scripts/g9.py --mixed 0 10000
+#   python scripts/g9.py --ledger 0 1000000
+# Build the locked release kernel, stage the shared library as a .node file,
+# and set CODEGRAPH_KERNEL=1 and CODEGRAPH_KERNEL_PATH to its absolute path.
+#   node scripts/g9-direct.cjs --require-native
+#   python scripts/g9.py --crossover 0 1000000

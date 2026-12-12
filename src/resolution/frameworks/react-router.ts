@@ -68,14 +68,14 @@ export const reactRouterRoot = appRootFor;
 /**
  * True for a route node `frameworks/react.ts` emitted, and no other.
  *
- * Its id is a verbatim reconstruction of the node's own fields, which no
- * other framework's route id is: a server route carries its METHOD
- * (`route:file:12:POST:/login`), a file-based page carries no line.
+ * Accept the local handle or the persisted router qualifier. Other
+ * routers can share the path, and a ledger ID carries no router tag.
  */
 function isReactRouterRoute(node: Node): boolean {
   return (
     (node.language === 'tsx' || node.language === 'jsx') &&
-    node.id === `route:${node.filePath}:${node.startLine}:${node.name}`
+    (node.id === `route:${node.filePath}:${node.startLine}:${node.name}` ||
+      node.qualifiedName === `${node.filePath}::react:route:${node.name}`)
   );
 }
 

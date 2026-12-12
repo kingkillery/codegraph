@@ -169,3 +169,18 @@ blocked = z.Store(retired, token, True)
 prove('accepted replacement excludes predecessor and all recorded retirements',
       z.And(sync_key != token, sync_key != past, fresh_key == sync_key),
       *history, z.Not(blocked[next_token]), retired[past])
+
+# Pin the executable prefix of the public method, not the CLI or a model of it.
+# indexAll takes the same mutex: a guard inside withLock would deadlock.
+facade = (ledger.parents[1] / 'index.ts').read_text(encoding='utf8')
+signature = 'async sync(options: IndexOptions = {}): Promise<SyncResult> {'
+sync_body = facade.split(signature, 1)[1].split('\n  }', 1)[0]
+sync_code = ' '.join(re.sub(r'^\s*//.*$', '', sync_body, flags=re.M).split())
+prefix = ("if (this.isIndexStale()) { const migrated = await this.indexAll(); "
+          "if (migrated.success !== true || migrated.filesErrored !== 0 || this.isIndexStale()) { "
+          "throw new Error('Index migration incomplete; run codegraph index'); } } "
+          "return this.indexMutex.withLock(async () => {")
+call = 'const result = await this.orchestrator.sync(options.onProgress, options.paths, backpressure);'
+if not sync_code.startswith(prefix) or call not in sync_code[len(prefix):]:
+    raise ValueError('unrecognized public sync migration or ordering')
+print('checked: CodeGraph.sync migrates stale indexes before orchestrator sync')

@@ -32,13 +32,13 @@ async function check() {
   const paths = require('node:path');
   const { createHash } = require('node:crypto');
   const { IdentityLedger, LEDGER } = require('../dist/extraction/identity-ledger');
-  function bind(path, text, graph) {
+  function bind(path, text, graph, token = (_, index) => `decl-${index}`) {
     const root = fs.mkdtempSync(paths.join(os.tmpdir(), 'ledger-'));
     try {
       const sha256 = createHash('sha256').update(text).digest('hex');
       const records = graph.nodes.filter(n => n.kind !== 'file').map((n, index) => ({
         name: n.name, kind: n.kind, path, sha256, startLine: n.startLine,
-        startColumn: n.startColumn, identity: `decl-${index}`, action: 'continue',
+        startColumn: n.startColumn, identity: token(n, index), action: 'continue',
       }));
       const save = entries => fs.writeFileSync(paths.join(root, LEDGER), JSON.stringify({version: 1, records: entries}));
       save(records);
@@ -140,6 +140,71 @@ async function check() {
     });
     assert.deepEqual(pair[0], pair[1], file);
   }
+  // A shared path must not leak into a different router's lookup table.
+  const { reactRouterTable } = require('../dist/resolution/frameworks/react-router');
+  const { tanstackTable } = require('../dist/resolution/frameworks/tanstack-router');
+  const { vueRouteTable, vueRouterResolver } = require('../dist/resolution/frameworks/vue-router');
+  const registeredRoutes = new Set();
+  for (const [framework, code, owner] of [
+    ['react', 'const X = <Route path="/x" element={<Page/>}/>;', reactRouterTable],
+    ['tanstack-router', "const Route = createFileRoute('/x')({ component: Page })", tanstackTable],
+    ['vue-router', "createRouter({ routes: [{ path: '/x', component: Page }] })", vueRouteTable],
+  ]) {
+    const file = framework === 'vue-router' ? 'src/App.ts' : 'src/App.tsx';
+    const pair = ['', '\n'].map(prefix => {
+      const graph = extractFromSource(file, prefix + code, file.endsWith('.tsx') ? 'tsx' : 'typescript', [framework]);
+      const routes = graph.nodes.filter(n => n.kind === 'route');
+      assert.equal(routes.length, 1, framework);
+      function checkOwner() {
+        const context = { getNodesByKind: () => routes, readFile: () => prefix + code };
+        assert.equal(owner(context).byRoot.get('')?.exact.get('/x')?.id, routes[0].id, framework);
+        for (const other of [reactRouterTable, tanstackTable, vueRouteTable]) {
+          if (other !== owner) assert.equal(other(context).byRoot.size, 0, framework);
+        }
+        if (owner === vueRouteTable) {
+          const ref = graph.unresolvedReferences.find(r => r.fromNodeId === routes[0].id && r.referenceName === 'Page');
+          assert.ok(ref, 'Vue route must reference Page');
+          const getNodesByName = () => [{ id: 'page', kind: 'component', filePath: 'src/Page.vue' }];
+          assert.equal(vueRouterResolver.resolve(ref, { ...context, getNodesByName })?.targetNodeId, 'page');
+        }
+        return routes[0].id;
+      }
+      const raw = checkOwner();
+      bind(file, prefix + code, graph, (n, i) => n.kind === 'route' ? 'screen' : `decl-${i}`);
+      return [raw, checkOwner()];
+    });
+    assert.deepEqual(pair[0], pair[1], framework);
+    registeredRoutes.add(pair[0][1]);
+  }
+  assert.equal(registeredRoutes.size, 1, 'changing router must not change a registered route ID');
+  // Two named handlers for the same route on one line share a local handle.
+  // Include an unambiguous route first to catch a partial merge as well.
+  const { expressResolver } = require('../dist/resolution/frameworks');
+  const path = 'routes.js';
+  const routes = "function keep() {}\napp.get('/ok', keep);\napp.get('/x', first); app.get('/x', second);";
+  const handle = `route:${path}:3:GET:/x`;
+  const local = expressResolver.extract(path, routes);
+  assert.equal(local.nodes.filter(n => n.id === handle).length, 2);
+  assert.deepEqual(local.references.filter(r => r.fromNodeId === handle).map(r => r.referenceName),
+    ['first', 'second']);
+  const collision = extractFromSource(path, routes, 'javascript', ['express']);
+  const owners = collision.nodes.filter(n => n.name === 'GET /x').map(n => n.id);
+  const bindings = collision.unresolvedReferences.filter(r => owners.includes(r.fromNodeId))
+    .map(r => [r.referenceName, owners.indexOf(r.fromNodeId)]);
+  assert.ok(collision.errors.some(e => e.message.includes(`Ambiguous framework node id in express: ${handle}`)),
+    `Express collision silently merged; handler to route index: ${JSON.stringify(bindings)}`);
+  const syntax = extractFromSource(path, routes, 'javascript');
+  assert.ok(syntax.nodes.some(n => n.name === 'keep' && n.kind === 'function'));
+  assert.deepEqual(collision.nodes.map(n => n.id), syntax.nodes.map(n => n.id));
+  assert.deepEqual(collision.unresolvedReferences, syntax.unresolvedReferences);
+  const separate = routes.replace('; app.get', ';\napp.get');
+  const unique = extractFromSource(path, separate, 'javascript', ['express']);
+  const routesByLine = unique.nodes.filter(n => n.kind === 'route');
+  assert.equal(new Set(routesByLine.map(n => n.id)).size, 3);
+  assert.deepEqual(routesByLine.map(n => [n.startLine,
+    unique.unresolvedReferences.filter(r => r.fromNodeId === n.id).map(r => r.referenceName)]),
+    [[2, ['keep']], [3, ['first']], [4, ['second']]]);
+  console.log('PASS: ambiguous Express handles reject the whole merge; unique handles preserve endpoints');
   assert.deepEqual(extractFromSource('template.twig', '{{ sample }}', 'twig').nodes, []);
   const hooks = ['', '\n'].map(gap => {
     const source = `<?php\n${gap}function sample_form_alter() { return 7; }`;

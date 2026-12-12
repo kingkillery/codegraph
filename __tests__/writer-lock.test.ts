@@ -36,6 +36,14 @@ describe('writer lock (#1740)', () => {
     return dir;
   }
 
+  function startHolder(): number {
+    holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+      stdio: 'ignore', windowsHide: true,
+    });
+    if (!holder.pid) throw new Error('Failed to spawn writer-lock holder');
+    return holder.pid;
+  }
+
   it('acquires and releases writer.pid', () => {
     const root = makeProject();
     const r = tryAcquireWriterLock(root, 'direct');
@@ -58,18 +66,16 @@ describe('writer lock (#1740)', () => {
 
   it('reports taken when a live foreign pid holds the lock', () => {
     const root = makeProject();
-    // Use our own pid first, then overwrite with a fake live-looking pid by
-    // writing a pid that is alive: process.pid of this test — simulate foreign
-    // by writing a different alive pid. On Linux, PID 1 is almost always alive.
+    const pid = startHolder();
     fs.writeFileSync(
       getWriterPidPath(root),
-      JSON.stringify({ pid: 1, mode: 'direct', startedAt: Date.now() }) + '\n',
+      JSON.stringify({ pid, mode: 'direct', startedAt: Date.now() }) + '\n',
       { flag: 'wx' },
     );
     const r = tryAcquireWriterLock(root, 'direct');
     expect(r.kind).toBe('taken');
     if (r.kind === 'taken') {
-      expect(r.existing?.pid).toBe(1);
+      expect(r.existing?.pid).toBe(pid);
       const msg = writerLockHeldMessage(r.existing, r.pidPath);
       expect(msg).toMatch(/writer lock held/i);
       expect(msg).toMatch(/CODEGRAPH_NO_DAEMON/);
@@ -105,11 +111,10 @@ describe('writer lock (#1740)', () => {
 
   it('rejects a fallback engine before opening when another process owns writer.pid', () => {
     const root = makeProject();
-    holder = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], { stdio: 'ignore' });
-    if (!holder.pid) throw new Error('Failed to spawn writer-lock holder');
+    const pid = startHolder();
     fs.writeFileSync(
       getWriterPidPath(root),
-      JSON.stringify({ pid: holder.pid, mode: 'daemon', startedAt: Date.now() }) + '\n',
+      JSON.stringify({ pid, mode: 'daemon', startedAt: Date.now() }) + '\n',
     );
 
     expect(() => new MCPEngine({ writerLockRoot: root })).toThrow(/writer lock held/i);

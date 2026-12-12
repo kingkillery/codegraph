@@ -1,5 +1,7 @@
 """Run python scripts/g9.py [history count] against the linked CLI."""
 import ast
+import hashlib
+import json
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
@@ -130,15 +132,213 @@ def transition_cover():
         print('measured transitions:', len(transitions), 'composed layout triples:', histories)
 
 
-def packed_histories(start, stop, *, ledger=False, crossover=False):
+def ledger_id(kind: str, token: str) -> str:
+    """Encode a ledger token without consulting the producer or its graph."""
+    return f'{kind}:ledger:' + token.encode('utf-16-le').hex()
+
+
+def mixed_graph(files: dict[str, str], slots: dict[str, list[str]], replacements: dict[str, str]):
+    """Oracle for our Python subset. Use AST positions, lexical owners and unique global callees."""
+    nodes, edges = Counter(), Counter()
+    records, links = [], []
+    targets, bodies = {}, {}
+    for path, text in files.items():
+        file_id = 'file:' + path
+        nodes[file_id, 'file', path, path, 1, 0, text.count('\n') + 1, 0] += 1
+        sha = hashlib.sha256(text.encode()).hexdigest()
+        tokens = iter(slots[path])
+
+        def visit(body, parent, method=False):
+            """Bind the next ledger slot to the declaration in lexical order."""
+            for stmt in body:
+                if isinstance(stmt, ast.ImportFrom):
+                    kind, name = 'import', stmt.module
+                    # `from lib import work` binds work, not the lib namespace.
+                    # The module specifier is a contained import declaration.
+                    links.extend((file_id, alias.name, 'imports') for alias in stmt.names)
+                elif isinstance(stmt, ast.ClassDef):
+                    kind, name = 'class', stmt.name
+                else:
+                    assert isinstance(stmt, ast.FunctionDef)
+                    kind, name = ('method' if method else 'function'), stmt.name
+                token = next(tokens)
+                key = ledger_id(kind, token)
+                record = {'path': path, 'sha256': sha, 'kind': kind, 'name': name,
+                          'startLine': stmt.lineno, 'startColumn': stmt.col_offset,
+                          'identity': token, 'action': 'continue'}
+                if token in replacements:
+                    record.update(action='replace', previous=replacements[token])
+                records.append(record)
+                nodes[key, kind, name, path, stmt.lineno, stmt.col_offset,
+                      stmt.end_lineno, stmt.end_col_offset] += 1
+                edges[parent, key, 'contains'] += 1
+                if isinstance(stmt, ast.ClassDef):
+                    visit(stmt.body, key, True)
+                elif isinstance(stmt, ast.FunctionDef):
+                    # AST dumps omit spacing and coordinates, so movement cannot
+                    # satisfy the minimum number of semantic body changes.
+                    bodies[token] = (ast.dump(stmt), stmt.lineno, stmt.end_col_offset)
+                    if not method:
+                        targets.setdefault(name, []).append(key)
+                    for call in ast.walk(stmt):
+                        if isinstance(call, ast.Call):
+                            assert isinstance(call.func, ast.Name)
+                            links.append((key, call.func.id, 'calls'))
+
+        visit(ast.parse(text).body, file_id)
+        assert next(tokens, None) is None
+    for source, name, kind in links:
+        target, = targets[name]
+        edges[source, target, kind] += 1
+    return records, bodies, (nodes, edges)
+
+
+def measure_mixed(project: Path, files, manifest, expected, command: str):
+    """Check all persisted nodes, spans and edges, including file and import nodes."""
+    project.mkdir(exist_ok=True)
+    for path, text in files.items():
+        (project / path).write_bytes(text.encode())
+    (project / '.codegraph-identities').write_text(json.dumps(manifest), encoding='utf8')
+    subprocess.run([shutil.which('codegraph'), *command.split()], cwd=project, check=True,
+                   timeout=180, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL)
+    with closing(sqlite3.connect(project / '.codegraph/codegraph.db')) as db:
+        nodes = Counter(db.execute('SELECT id,kind,name,file_path,start_line,start_column,'
+                                   'end_line,end_column FROM nodes'))
+        edges = Counter(db.execute('SELECT source,target,kind FROM edges'))
+    ids = {row[0] for row in nodes}
+    assert len(ids) == nodes.total() == expected[0].total(), 'mixed: missing or colliding declarations'
+    assert all(a in ids and b in ids for a, b, _ in edges), 'mixed: dangling endpoint'
+    for label, actual, want in [('declarations/spans', nodes, expected[0]), ('edges', edges, expected[1])]:
+        assert actual == want, (f'mixed {command} {label}', 'missing', (want - actual).most_common(3),
+                                'extra', (actual - want).most_common(3))
+    return nodes, edges
+
+
+def mixed_fixture() -> None:
+    """Only the ledger replaces work; the unchanged caller must follow its new endpoint."""
+    with tempfile.TemporaryDirectory() as td:
+        for stage in range(2):
+            files = {'lib.py': 'class A:\n    def same(self):\n        return 1\n'
+                               'class B:\n    def same(self):\n        return 2\n'
+                               'def twin():\n    return 3\ndef twin():\n    return 3\n'
+                               f'def keep():\n    return {stage}\ndef work():\n    return 4\n',
+                     'user.py': 'from lib import work\ndef use():\n    return work()\n'}
+            slots = {'lib.py': ['A', 'A.same', 'B', 'B.same', 't1', 't2', 'keep', f'work{stage}'],
+                     'user.py': ['lib', 'use']}
+            records, _, expected = mixed_graph(files, slots, {'work1': 'work0'} if stage else {})
+            manifest = {'version': 1, 'records': records}
+            actual = measure_mixed(Path(td) / 'live', files, manifest, expected, 'sync' if stage else 'init -y')
+            assert actual == measure_mixed(Path(td) / str(stage), files, manifest, expected, 'init -y')
+    print('PASS: mixed fixture with scoped siblings, twins, continuation, replacement and cross-file call')
+
+
+def mixed_sources(start: int, stop: int, stage: int):
+    """Pack ten declarations per family; import and file nodes are additional."""
+    files, slots, replacements, retired = {}, {}, {}, []
+    for offset in range(start, stop, 100):
+        module = f'providers{offset}'
+        library, client = module + '.py', f'clients{offset}.py'
+        blocks, users, imports = [], [], []
+        for seed in range(offset, min(offset + 100, stop), 10):
+            # A short last family is useful when bisecting a failing range.
+            if seed + 10 > stop:
+                for j in range(seed, stop):
+                    blocks.append(([f'tail{j}'], f'def tail{j}():\n    return {stage}'))
+                break
+            name = f'work{seed}'
+            token = f'{name}@{stage}'
+            if stage:
+                replacements[token] = f'{name}@{stage - 1}'
+                retired.extend(f'{name}@{old}' for old in range(stage - 1))
+            # work is replaced even at identical body; keep changes its callee.
+            callee = name if (seed // 10 + stage) % 2 else f'alt{seed}'
+            blocks.extend([
+                ([token], f'def {name}():\n    return {seed}'),
+                ([f'keep{seed}'], f'def keep{seed}():\n    return {callee}()'),
+                ([f'alt{seed}'], f'def alt{seed}():\n    return {seed} + {stage}'),
+            ])
+            for scope in ('A', 'B'):
+                owner = scope + str(seed)
+                value = seed + (stage if scope == 'A' else 7)
+                blocks.append(([owner, owner + '.same'],
+                               f'class {owner}:\n    def same{seed}(self):\n        return {value}'))
+                blocks.append(([owner + '.twin'], f'def twin{seed}():\n    return 3'))
+            imports.append(name)
+            users.append(([f'use{seed}'], f'def use{seed}():\n    return {name}()'))
+
+        # Layout uses its own stream, never the edit/replacement decisions.
+        # Half the clients stay byte-identical while their targets are replaced.
+        for path, parts in [(library, blocks), (client, users)]:
+            if not parts:
+                continue
+            frozen = path == client and (offset // 100) % 2 == 0
+            rng = random.Random(f'{path}:{0 if frozen else stage}')
+            rng.shuffle(parts)
+            files[path], slots[path] = '', []
+            if path == client:
+                files[path] = f'from {module} import {", ".join(imports)}\n'
+                slots[path].append(module)
+            for identities, text in parts:
+                spaces = ' ' * rng.randrange(1, 6)
+                files[path] += '\n' * rng.randrange(1, 5) + text.replace('return ', 'return' + spaces) + '\n'
+                slots[path].extend(identities)
+    return files, slots, replacements, retired
+
+
+def mixed_batch(start: int, stop: int) -> None:
+    """Compare real updates and independent fresh projects to an AST oracle on every save."""
+    previous, prior_bodies, history = {}, {}, set()
+    with tempfile.TemporaryDirectory() as td:
+        for stage in range(3):
+            files, slots, replacements, retired = mixed_sources(start, stop, stage)
+            records, bodies, expected = mixed_graph(files, slots, replacements)
+            manifest = {'version': 1, 'records': records, 'retired': retired}
+            by_selector = {(r['path'], r['startLine'], r['startColumn']): r['identity'] for r in records}
+            assert len(by_selector) == len(records)
+            active = {r['identity'] for r in records if r['kind'] != 'import'}
+            assert len(active) == stop - start
+            groups = (stop - start) // 10
+            methods = Counter((r['path'], r['name']) for r in records if r['kind'] == 'method')
+            assert sum(n == 2 for n in methods.values()) == groups
+            duplicates = Counter((r['path'], r['name']) for r in records if r['kind'] == 'function')
+            assert sum(n == 2 for n in duplicates.values()) == groups
+            paths = {row[0]: row[3] for row in expected[0]}
+            cross = sum(n for (a, b, k), n in expected[1].items() if k == 'calls' and paths[a] != paths[b])
+            assert cross == groups
+            common = bodies.keys() & prior_bodies.keys()
+            edits = {t for t in common if bodies[t][0] != prior_bodies[t][0]}
+            if stage:
+                assert 5 * len(edits) >= len(active), 'mixed: too few body edits'
+                if groups >= 10:
+                    assert any(bodies[t][1] != prior_bodies[t][1] for t in common - edits)
+                    assert any(bodies[t][2] != prior_bodies[t][2] for t in common - edits)
+            prior_bodies = bodies
+
+            actual = measure_mixed(Path(td) / 'live', files, manifest, expected, 'sync' if stage else 'init -y')
+            assert actual == measure_mixed(Path(td) / str(stage), files, manifest, expected, 'init -y')
+            current = {by_selector[path, line, col]: key
+                       for key, kind, _, path, line, col, *_ in actual[0] if kind not in ('file', 'import')}
+            assert current.keys() == active
+            if stage:
+                assert len(replacements) == groups
+                assert previous.keys() - active == set(replacements.values())
+                assert active - previous.keys() == replacements.keys()
+                assert all(current[t] == previous[t] for t in active & previous.keys()), 'mixed: churn'
+                assert not history.intersection(current[t] for t in replacements), 'mixed: false continuity'
+            previous = current
+            history.update(current.values())
+            print(f'mixed [{start},{stop}) stage={stage} symbols={len(active)} replacements={len(replacements)} '
+                  f'body edits={len(edits)} cross-file calls={cross} edges={actual[1].total()}', flush=True)
+    print('PASS: churn=0 false continuity=0 collisions=0 dangling=0 span errors=0 edge drift=0')
+
+
+def packed_histories(start, stop, *, ledger=False, crossover=False, mixed=False):
     """Exercise actual three-save histories in bounded, disjoint batches.
 
     A symbol's three layouts encode its seed in base 100. Each layout has
     independent leading gap and return-token spacing. No history is inferred
     from another. A shared file tests interference between adjacent edits.
     """
-    import hashlib
-    import json
     import os
 
     if crossover:
@@ -151,6 +351,9 @@ def packed_histories(start, stop, *, ledger=False, crossover=False):
 
     assert 0 <= start < stop <= 1_000_000
     for offset in range(start, stop, 10000):
+        if mixed:
+            mixed_batch(offset, min(offset + 10000, stop))
+            continue
         with tempfile.TemporaryDirectory() as td:
             live = Path(td) / 'live'
             reference = None
@@ -212,6 +415,10 @@ if __name__ == '__main__':
         raise RuntimeError('G9 requires enabled assertions')
     if sys.argv[1:] == ['--transition-cover']:
         transition_cover()
+    elif sys.argv[1:] == ['--mixed-fixture']:
+        mixed_fixture()
+    elif sys.argv[1:2] == ['--mixed']:
+        packed_histories(*map(int, sys.argv[2:]), mixed=True)
     elif sys.argv[1:2] == ['--packed']:
         packed_histories(*map(int, sys.argv[2:]))
     elif sys.argv[1:2] == ['--ledger']:

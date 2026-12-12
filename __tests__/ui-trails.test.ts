@@ -5,11 +5,9 @@
  * they are the two the feature exists for:
  *
  * 1. **A trail survives a re-index.** The suite indexes a project, saves a
- *    trail, then EDITS the files so every node id changes (a symbol shifts down
- *    a file, another moves to a different file, a third is deleted), re-indexes,
- *    and asserts the trail still opens and says what became of each hop. That
- *    cannot be faked: node ids contain a start line, so the ids really do all
- *    change.
+ *    trail, edits two function bodies, moves a third to another file, and
+ *    deletes the fourth. After re-indexing, verify the physical ids changed
+ *    and the trail still opens and says what became of each hop.
  * 2. **The write boundary.** `POST` without the marker header, from a foreign
  *    `Origin`, or against a `--read-only` server has to be refused — by a real
  *    loopback server, because the refusals live in the request handler and not
@@ -486,20 +484,17 @@ describe('a saved trail survives a re-index', () => {
     const idsBefore = before.hops.map((h: any) => h.id);
 
     // Now move the world underneath it:
-    //  - `handleRequest` shifts down its file (a node id contains its start
-    //    line, so its id changes while it is the same symbol);
+    //  - `handleRequest` moves down and both it and `load` change bodies;
     //  - `read` moves to a different file entirely;
     //  - `retired` is deleted.
     fs.writeFileSync(
       path.join(SRC(), 'handler.ts'),
       `import { load } from './service';
 
-// A comment inserted above the symbol. This alone renames it.
-// Another line.
-// And another.
+// Moving a function alone no longer changes its id.
 
 export function handleRequest(key: string): string {
-  return load(key);
+  return load(key.trim());
 }
 `
     );
@@ -508,7 +503,7 @@ export function handleRequest(key: string): string {
       `import { read } from './store';
 
 export function load(key: string): string {
-  return read(key);
+  return read(key.trim());
 }
 `
     );
@@ -528,8 +523,10 @@ export function load(key: string): string {
 
     // Every id really did change — otherwise this test proves nothing.
     const idsAfter = after.hops.map((h: any) => h.id);
-    expect(idsAfter[0]).not.toBe(idsBefore[0]);
-    expect(idsAfter[0]).toBeTruthy();
+    for (const index of [0, 1, 2]) {
+      expect(idsAfter[index]).not.toBe(idsBefore[index]);
+      expect(idsAfter[index]).toBeTruthy();
+    }
 
     const [handle, load, read, retired] = after.hops;
     expect(handle.status).toBe('ok');

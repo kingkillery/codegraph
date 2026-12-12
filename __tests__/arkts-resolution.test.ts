@@ -23,13 +23,23 @@ beforeAll(async () => {
   await loadAllGrammars();
 });
 
-describe('ArkTS attribute-chain resolution precision', () => {
-  let tmpDir: string | undefined;
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    tmpDir = undefined;
-  });
+let tmpDir: string | undefined;
+let graph: CodeGraph | undefined;
 
+async function indexProject(dir: string): Promise<CodeGraph> {
+  graph = CodeGraph.initSync(dir);
+  await graph.indexAll();
+  return graph;
+}
+
+afterEach(() => {
+  graph?.close();
+  graph = undefined;
+  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  tmpDir = undefined;
+});
+
+describe('ArkTS attribute-chain resolution precision', () => {
   it('links .titleStyle() to the @Extend helper but never .width() to a decoy symbol', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-arkts-'));
     fs.mkdirSync(path.join(tmpDir, 'pages'));
@@ -65,8 +75,7 @@ describe('ArkTS attribute-chain resolution precision', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const fns = cg.getNodesByKind('function');
     const titleStyle = fns.find((n) => n.name === 'titleStyle');
@@ -98,12 +107,6 @@ describe('ArkTS attribute-chain resolution precision', () => {
 });
 
 describe('ArkTS ohpm workspace import resolution', () => {
-  let tmpDir: string | undefined;
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    tmpDir = undefined;
-  });
-
   it('resolves a bare workspace import through oh-package.json5 file: deps', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-ohpm-'));
     fs.mkdirSync(path.join(tmpDir, 'core/data/src/main/ets'), { recursive: true });
@@ -146,8 +149,7 @@ describe('ArkTS ohpm workspace import resolution', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const classes = cg.getNodesByKind('class');
     const repo = classes.find((n) => n.name === 'CartRepository');
@@ -167,12 +169,6 @@ describe('ArkTS ohpm workspace import resolution', () => {
 });
 
 describe('ArkUI state → build() re-render bridge (assignment-gated)', () => {
-  let tmpDir: string | undefined;
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    tmpDir = undefined;
-  });
-
   it('links assigning methods to build(), but not read-only methods', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-arkui-state-'));
     fs.writeFileSync(
@@ -201,8 +197,7 @@ describe('ArkUI state → build() re-render bridge (assignment-gated)', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const methods = cg.getNodesByKind('method');
     const build = methods.find((n) => n.qualifiedName === 'Page::build')!;
@@ -228,12 +223,6 @@ describe('ArkUI state → build() re-render bridge (assignment-gated)', () => {
 });
 
 describe('ArkUI @ohos.events.emitter bridge', () => {
-  let tmpDir: string | undefined;
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    tmpDir = undefined;
-  });
-
   it('links emit → on through a shared named constant, chased through a local EventsId', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-arkui-emitter-'));
     fs.writeFileSync(
@@ -266,8 +255,7 @@ describe('ArkUI @ohos.events.emitter bridge', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const methods = cg.getNodesByKind('method');
     const publishAdd = methods.find((n) => n.qualifiedName === 'Bus::publishAdd')!;
@@ -299,8 +287,7 @@ describe('ArkUI @ohos.events.emitter bridge', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const fns = cg.getNodesByKind('function');
     const fireA = fns.find((n) => n.name === 'fireA')!;
@@ -313,12 +300,6 @@ describe('ArkUI @ohos.events.emitter bridge', () => {
 });
 
 describe('ArkUI router bridge (pushUrl literal → @Entry struct)', () => {
-  let tmpDir: string | undefined;
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    tmpDir = undefined;
-  });
-
   it('links the navigating method to the target page struct, standard layout only', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-arkui-router-'));
     fs.mkdirSync(path.join(tmpDir, 'entry/src/main/ets/pages'), { recursive: true });
@@ -343,8 +324,7 @@ describe('ArkUI router bridge (pushUrl literal → @Entry struct)', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const methods = cg.getNodesByKind('method');
     const openDetail = methods.find((n) => n.qualifiedName === 'Home::openDetail')!;
@@ -361,12 +341,6 @@ describe('ArkUI router bridge (pushUrl literal → @Entry struct)', () => {
 });
 
 describe('ohpm main entry (custom barrel + .ts consumer)', () => {
-  let tmpDir: string | undefined;
-  afterEach(() => {
-    if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
-    tmpDir = undefined;
-  });
-
   it('resolves a bare import through a custom main, from an .ets AND a .ts consumer', async () => {
     tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'cg-ohpm-main-'));
     fs.mkdirSync(path.join(tmpDir, 'core/data/src'), { recursive: true });
@@ -408,8 +382,7 @@ describe('ohpm main entry (custom barrel + .ts consumer)', () => {
         '}\n'
     );
 
-    const cg = CodeGraph.initSync(tmpDir);
-    await cg.indexAll();
+    const cg = await indexProject(tmpDir);
 
     const classes = cg.getNodesByKind('class');
     const repo = classes.find((n) => n.name === 'CartRepository')!;

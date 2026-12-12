@@ -169,7 +169,7 @@ export type VueRouteTable = RootedRouteTable<VueAppRoutes>;
 /** True for a route node this resolver emitted, and no other. */
 function isVueConfigRoute(node: Node): boolean {
   return node.id === routeId(node.filePath, node.startLine, node.name) ||
-    /^route:(?:route|ledger):[a-f0-9]+:vue$/.test(node.id);
+    node.qualifiedName === `${node.filePath}::vue-router:route:${node.name}`;
 }
 
 /** True for a Nuxt page route `frameworks/vue.ts` emitted. */
@@ -265,8 +265,12 @@ export function parseVuePathObject(expr: string): HrefLiteral | null {
 }
 
 /** True for the `calls` ref this resolver's `extract` emitted from a route to its component. */
-function isVueRouteRef(ref: UnresolvedRef): boolean {
-  return ref.fromNodeId.startsWith('route:') && ref.fromNodeId.endsWith(':vue');
+function isVueRouteRef(ref: UnresolvedRef, context: ResolutionContext): boolean {
+  const id = ref.fromNodeId;
+  if (!id.startsWith('route:')) return false;
+  if (!id.startsWith('route:ledger:')) return id.endsWith(':vue');
+  const node = context.getNodeById?.(id) ?? context.getNodesByKind('route').find(n => n.id === id);
+  return !!node && isVueConfigRoute(node);
 }
 
 /**
@@ -352,7 +356,7 @@ export const vueRouterResolver: FrameworkResolver = {
     // bound here rather than by name alone: a Vue app usually has a `.vue`
     // `Login` view AND a `login` action in a store, and only one of them is
     // the screen.
-    if (isVueRouteRef(ref)) {
+    if (isVueRouteRef(ref, context)) {
       const component = vueComponentNamed(ref.referenceName, ref.filePath, context);
       return component
         ? { original: ref, targetNodeId: component.id, confidence: 0.95, resolvedBy: 'framework' }

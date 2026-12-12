@@ -40,6 +40,7 @@ import * as path from 'path';
 import { CodeGraph } from '../src';
 import { getDaemonSocketPath } from '../src/mcp/daemon-paths';
 import { CodeGraphPackageVersion } from '../src/mcp/version';
+import { killAndAwaitClose, removeServerFixture } from './helpers/owned-child';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -49,8 +50,8 @@ interface SpawnedServer {
   stderr: string[];
 }
 
-function spawnServer(cwd: string, env: NodeJS.ProcessEnv = {}): SpawnedServer {
-  const child = spawn(process.execPath, [BIN, 'serve', '--mcp'], {
+function spawnServer(cwd: string, env: NodeJS.ProcessEnv = {}, nodeArgs: string[] = []): SpawnedServer {
+  const child = spawn(process.execPath, [...nodeArgs, BIN, 'serve', '--mcp'], {
     cwd,
     stdio: ['pipe', 'pipe', 'pipe'],
     // #618: the daemon-attach log line is now off by default; opt the test
@@ -185,18 +186,24 @@ describe('Shared MCP daemon (issue #411)', () => {
   });
 
   afterEach(async () => {
-    killTree(...servers.map((s) => s.child));
     // The daemon is detached (not a tracked child) — reap it explicitly via the
     // pid it recorded, so a test can't leak a background daemon. Guard against
     // our own pid: the version-mismatch test plants `pid: process.pid` in the
     // lockfile, and we must never SIGKILL the vitest worker.
     const daemonPid = readLockPid(realRoot);
-    if (daemonPid && daemonPid !== process.pid && isAlive(daemonPid)) {
-      try { process.kill(daemonPid, 'SIGKILL'); } catch { /* race */ }
+    try {
+      if (daemonPid && daemonPid !== process.pid && isAlive(daemonPid)) {
+        const owner = servers.find(s => s.stderr.includes(`test-daemon-spawn ${daemonPid}`));
+        try { process.kill(daemonPid, 'SIGKILL'); } catch { /* race */ }
+        // On Windows a PID can disappear before the OS releases the cwd.
+        // Keep the race observer alive for the actual close notification.
+        await waitFor(() => owner ? owner.stderr.includes(`test-daemon-close ${daemonPid}`) : !isAlive(daemonPid),
+          5000, 25, 'daemon to exit');
+      }
+    } finally {
+      await Promise.all(servers.splice(0).map(({ child }) => killAndAwaitClose(child)));
     }
-    await new Promise((r) => setTimeout(r, 50));
-    servers.length = 0;
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    await removeServerFixture(tempDir);
   });
 
   it('two invocations share ONE detached daemon; both attach as proxies', async () => {
@@ -243,7 +250,8 @@ describe('Shared MCP daemon (issue #411)', () => {
 
     // Fire three launchers as close to simultaneously as possible — this is the
     // race window where the old code could end up with two daemons.
-    const procs = [spawnServer(tempDir, env), spawnServer(tempDir, env), spawnServer(tempDir, env)];
+    const observe = ['--require', path.join(__dirname, 'helpers', 'daemon-candidates.cjs')];
+    const procs = Array.from({ length: 3 }, () => spawnServer(tempDir, env, observe));
     procs.forEach((p, i) => { servers.push(p); sendInitialize(p.child, `file://${tempDir}`, i + 1); });
 
     // All three get a valid initialize response...
@@ -256,11 +264,23 @@ describe('Shared MCP daemon (issue #411)', () => {
       await waitFor(() => p.stderr.some((l) => l.includes('Attached to shared daemon')), 10000);
     }
 
+    // A proxy can be attached while its own candidate is still starting.
+    // Keep the winner alive until the losers close; killing it sooner lets
+    // a late candidate take the lock and outlive the fixture on Windows.
+    const winner = readLockPid(realRoot);
+    const candidates = procs.flatMap(p => p.stderr)
+      .filter(line => line.startsWith('test-daemon-spawn '))
+      .map(line => Number(line.split(' ')[1]));
+    expect(candidates).toContain(winner);
+    await waitFor(() => candidates.every(pid => pid === winner ||
+      procs.some(p => p.stderr.includes(`test-daemon-close ${pid}`))), 10000, 25, 'losing daemon candidates to exit');
+
     // The decisive assertion: exactly ONE daemon bound the socket. Losing
     // candidates log "already holds the lock; exiting" and never listen.
     expect(countListeningLines(realRoot)).toBe(1);
     const daemonPid = readLockPid(realRoot);
     expect(daemonPid).toBeTruthy();
+    expect(daemonPid).toBe(winner);
     expect(isAlive(daemonPid!)).toBe(true);
   }, 45000);
 

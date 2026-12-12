@@ -689,15 +689,17 @@ export class CodeGraph {
         // engine produces richer extraction than the one on disk. Only on a
         // real full index — a sync touches a subset, so it must NOT advance the
         // extraction stamp (the bulk would still be stale). See extraction-version.ts.
-        if (result.success && result.filesIndexed > 0 && result.filesErrored === 0) {
-          try {
-            this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
-            this.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION));
-          } catch { /* metadata is advisory — never fail an index over it */ }
-        }
-
         if (result.success && result.filesErrored === 0 &&
           (result.filesDiscovered === undefined || result.filesIndexed + result.filesSkipped >= result.filesDiscovered)) {
+          // A scan containing only oversized files records skip markers but
+          // indexes no symbols. It still completes migration if there are no
+          // old nodes left. Never stamp a partial scan or an untouched graph.
+          if (result.filesIndexed > 0 || this.queries.getNodeAndEdgeCount().nodes === 0) {
+            try {
+              this.queries.setMetadata('indexed_with_version', CodeGraphPackageVersion);
+              this.queries.setMetadata('indexed_with_extraction_version', String(EXTRACTION_VERSION));
+            } catch { /* metadata is advisory — never fail an index over it */ }
+          }
           this.orchestrator.finishGitIndexState(gitState, true);
         }
 
@@ -782,6 +784,15 @@ export class CodeGraph {
    * Uses a mutex to prevent concurrent indexing operations.
    */
   async sync(options: IndexOptions = {}): Promise<SyncResult> {
+    // Unchanged files can still carry legacy physical IDs. Migrate the whole
+    // index even for a scoped sync, before taking the mutex indexAll needs.
+    if (this.isIndexStale()) {
+      const migrated = await this.indexAll();
+      if (migrated.success !== true || migrated.filesErrored !== 0 || this.isIndexStale()) {
+        throw new Error('Index migration incomplete; run codegraph index');
+      }
+    }
+
     return this.indexMutex.withLock(async () => {
       try {
         this.fileLock.acquire();

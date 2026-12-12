@@ -19,6 +19,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
+import { killAndAwaitClose, removeServerFixture } from './helpers/owned-child';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -113,12 +114,13 @@ describe('MCP workspace sub-project adoption (#1606) + no-default diagnostics (#
     ws = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-mcp-ws-'));
   });
 
-  afterEach(() => {
-    if (child && !child.killed) {
-      child.kill('SIGKILL');
+  afterEach(async () => {
+    if (child) {
+      const owned = child;
       child = null;
+      await killAndAwaitClose(owned);
     }
-    fs.rmSync(ws, { recursive: true, force: true });
+    await removeServerFixture(ws);
   });
 
   it('adopts the single indexed sub-project below a workspace root as the default project', async () => {

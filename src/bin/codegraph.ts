@@ -955,15 +955,11 @@ program
       const { default: CodeGraph } = await loadCodeGraph();
       const cg = await CodeGraph.open(projectPath);
 
-      // A content-only sync misses unchanged files with legacy symbol IDs.
-      // Never mix extraction generations in the same incremental update.
+      // Let sync own migration; skip incremental progress UI for stale indexes.
       if (cg.isIndexStale()) {
         try {
-          const migrated = await cg.indexAll();
-          if (!migrated.success || migrated.filesErrored || cg.isIndexStale()) {
-            throw new Error('Index migration incomplete; run codegraph index');
-          }
-          if (!options.quiet) console.log(`Reindexed ${migrated.filesIndexed} files for the new extraction version`);
+          await cg.sync();
+          if (!options.quiet) console.log('Reindexed for the new extraction version');
         } finally {
           cg.destroy();
         }

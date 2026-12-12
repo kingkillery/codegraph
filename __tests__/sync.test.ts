@@ -152,7 +152,10 @@ describe('Sync Module', () => {
 
       it('persists an oversized skipped file so later syncs do not retry it (#1557)', async () => {
         const filePath = path.join(testDir, 'src', 'oversized.ts');
-        fs.writeFileSync(filePath, 'const value = 1;\n'.repeat(70_000));
+        // Keep the file over 1 MiB without repeating identical bytes: on
+        // Windows the first open of that fixture alone took over 20 seconds.
+        const oversized = Array.from({ length: 70_000 }, (_, i) => `const value${i} = ${i};\n`).join('');
+        fs.writeFileSync(filePath, oversized);
 
         const first = await cg.sync();
         expect(first.filesAdded).toBe(1);

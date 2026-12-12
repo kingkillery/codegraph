@@ -16,6 +16,7 @@ import * as fs from 'fs';
 import * as path from 'path';
 import * as os from 'os';
 import { CodeGraph } from '../src';
+import { killAndAwaitClose, removeServerFixture } from './helpers/owned-child';
 
 const BIN = path.resolve(__dirname, '../dist/bin/codegraph.js');
 
@@ -107,12 +108,13 @@ describe('MCP initialize handshake (issue #172)', () => {
     tempDir = fs.mkdtempSync(path.join(os.tmpdir(), 'codegraph-mcp-init-'));
   });
 
-  afterEach(() => {
-    if (child && !child.killed) {
-      child.kill('SIGKILL');
+  afterEach(async () => {
+    if (child) {
+      const owned = child;
       child = null;
+      await killAndAwaitClose(owned);
     }
-    fs.rmSync(tempDir, { recursive: true, force: true });
+    await removeServerFixture(tempDir);
   });
 
   it('responds to initialize quickly when no .codegraph exists in cwd', async () => {
